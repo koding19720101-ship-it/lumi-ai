@@ -1,0 +1,181 @@
+@import "tailwindcss";
+
+@theme {
+  --color-lumi-canvas: #FFFCFA;
+  --color-lumi-surface: #FFF5ED;
+  --color-lumi-surface-hover: #FFECE0;
+  --color-lumi-border: #F0DCD0;
+  --color-lumi-border-strong: #E4C4B0;
+  --color-lumi-ink: #261912;
+  --color-lumi-ink-muted: #6E5A4F;
+  --color-lumi-ink-subtle: #968176;
+  --color-lumi-orange: #EA580C;
+  --color-lumi-orange-hover: #C2410C;
+  --color-lumi-orange-soft: #FFEDD5;
+  --color-lumi-orange-tint: #FFF7ED;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans KR", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --background: #FFFCFA;
+  --surface: #FFF5ED;
+  --border: #F0DCD0;
+  --foreground: #261912;
+  --muted-foreground: #6E5A4F;
+  --primary: #EA580C;
+  --primary-hover: #C2410C;
+  --primary-soft: #FFEDD5;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #E4C4B0 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #E4C4B0;
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #D2A88E;
+  }
+}
+
+/* Shimmer effect for active thinking status text (like real AI interfaces) */
+@keyframes lumi-shimmer {
+  0% {
+    background-position: 200% center;
+  }
+  100% {
+    background-position: -200% center;
+  }
+}
+
+.lumi-thinking-shimmer {
+  background: linear-gradient(
+    90deg,
+    #9A3412 0%,
+    #9A3412 35%,
+    #FB923C 50%,
+    #9A3412 65%,
+    #9A3412 100%
+  );
+  background-size: 200% auto;
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: lumi-shimmer 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lumi-thinking-shimmer {
+    animation: none;
+    color: #9A3412;
+    background: none;
+  }
+}
+
+/* Subtle enter animation for messages */
+@keyframes lumi-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.lumi-message-enter {
+  animation: lumi-fade-up 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Markdown prose inside ChatGPT-style AI replies */
+.lumi-prose p {
+  margin-bottom: 0.75rem;
+  line-height: 1.7;
+}
+.lumi-prose p:last-child {
+  margin-bottom: 0;
+}
+.lumi-prose h1,
+.lumi-prose h2,
+.lumi-prose h3 {
+  font-weight: 700;
+  color: #261912;
+  margin-top: 1.15rem;
+  margin-bottom: 0.5rem;
+  line-height: 1.35;
+}
+.lumi-prose h1 { font-size: 1.25rem; }
+.lumi-prose h2 { font-size: 1.125rem; }
+.lumi-prose h3 { font-size: 1rem; }
+.lumi-prose ul,
+.lumi-prose ol {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+  line-height: 1.65;
+}
+.lumi-prose ul { list-style-type: disc; }
+.lumi-prose ol { list-style-type: decimal; }
+.lumi-prose li { margin-bottom: 0.25rem; }
+.lumi-prose blockquote {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.875rem;
+  background-color: #FFF5ED;
+  border: 1px solid #F0DCD0;
+  border-radius: 0.625rem;
+  color: #5A453A;
+}
+.lumi-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.875rem;
+}
+.lumi-prose th,
+.lumi-prose td {
+  border: 1px solid #F0DCD0;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+.lumi-prose th {
+  background-color: #FFF5ED;
+  font-weight: 600;
+}
+.lumi-prose a {
+  color: #EA580C;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.lumi-prose a:hover {
+  color: #C2410C;
+}
+.lumi-prose hr {
+  border-color: #F0DCD0;
+  margin: 1rem 0;
+}

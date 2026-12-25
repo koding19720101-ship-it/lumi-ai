@@ -1,0 +1,947 @@
+import crypto from 'crypto';
+import path from 'path';
+import type {
+  Attachment,
+  AttachmentKind,
+  ChatMessage,
+  ConversationForAi,
+  ConversationPublic,
+  OnlineAiInfo,
+  StatusStep,
+  UserRole,
+} from '../types.js';
+import {
+  loadStore,
+  saveFileBinary,
+  saveStore,
+  type PersistedStore,
+  type StoredConversation,
+  type StoredFileMeta,
+} from './storage.js';
+
+export const AI_MODE_PASSWORD = process.env.AI_MODE_PASSWORD || 'lumi1234';
+export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
+export const PRESENCE_TTL_MS = 12_000; // 12 seconds for HTTP polling clients
+export const WAITING_STATUS_TEXT = '대기 중...';
+
+export function hashSecret(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+export function safeComparePassword(input: string, expected: string): boolean {
+  const a = Buffer.from(hashSecret(input), 'hex');
+  const b = Buffer.from(hashSecret(expected), 'hex');
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function sanitizeNickname(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\s+/g, ' ').slice(0, 20);
+}
+
+export function sanitizeText(raw: unknown, maxLen = 8000): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\r\n/g, '\n').trim().slice(0, maxLen);
+}
+
+export function sanitizeStatusText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\s+/g, ' ').slice(0, 60);
+}
+
+export function decodeOriginalFilename(rawName: string): string {
+  try {
+    const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
+    if (!decoded.includes('\uFFFD') && decoded !== rawName) {
+      return decoded;
+    }
+  } catch {
+    // ignore
+  }
+  return rawName;
+}
+
+export function isSafeInlineImageMime(mime: string): boolean {
+  return (
+    mime === 'image/png' ||
+    mime === 'image/jpeg' ||
+    mime === 'image/webp' ||
+    mime === 'image/gif'
+  );
+}
+
+export function isTextPreviewable(filename: string, mimeType: string): boolean {
+  if (mimeType.startsWith('text/')) return true;
+  if (mimeType === 'application/json' || mimeType === 'application/javascript') return true;
+  const lower = filename.toLowerCase();
+  const exts = [
+    '.py',
+    '.js',
+    '.ts',
+    '.tsx',
+    '.jsx',
+    '.html',
+    '.css',
+    '.json',
+    '.txt',
+    '.md',
+    '.c',
+    '.cpp',
+    '.h',
+    '.java',
+    '.sql',
+    '.xml',
+    '.yaml',
+    '.yml',
+    '.csv',
+    '.sh',
+  ];
+  return exts.some((ext) => lower.endsWith(ext));
+}
+
+function makeConversationTitle(text: string, attachments: Attachment[]): string {
+  if (text.length > 0) {
+    const singleLine = text.replace(/\s+/g, ' ').trim();
+    return singleLine.length > 34 ? `${singleLine.slice(0, 34)}…` : singleLine;
+  }
+  if (attachments.length > 0) {
+    return attachments[0].filename;
+  }
+  return '새 대화';
+}
+
+export function toPublicConversation(conv: StoredConversation): ConversationPublic {
+  return {
+    id: conv.id,
+    title: conv.title,
+    userClientId: conv.userClientId,
+    userNickname: conv.userNickname,
+    status: conv.status,
+    pendingStartedAt: conv.pendingStartedAt,
+    currentStatusText: conv.currentStatusText,
+    statusHistory: conv.statusHistory,
+    createdAt: conv.createdAt,
+    updatedAt: conv.updatedAt,
+    messages: conv.messages,
+  };
+}
+
+export function toAiConversation(
+  conv: StoredConversation,
+  viewerAiClientId: string
+): ConversationForAi {
+  return {
+    ...toPublicConversation(conv),
+    assignedAiClientId: conv.assignedAiClientId,
+    isAssignedToMe: conv.assignedAiClientId === viewerAiClientId,
+  };
+}
+
+// Optional live WebSocket presence hook (registered only by server.ts)
+type LiveSocketPresenceProvider = () => Array<{
+  clientId: string;
+  nickname: string;
+  role: UserRole;
+  aiAuthorized: boolean;
+}>;
+
+type StateChangeListener = (changedConversations: StoredConversation[], deletedId?: string) => void;
+
+let wsPresenceProvider: LiveSocketPresenceProvider | null = null;
+const changeListeners = new Set<StateChangeListener>();
+
+export function registerWsPresenceProvider(provider: LiveSocketPresenceProvider | null): void {
+  wsPresenceProvider = provider;
+}
+
+export function onStoreChange(listener: StateChangeListener): () => void {
+  changeListeners.add(listener);
+  return () => changeListeners.delete(listener);
+}
+
+function emitChange(changed: StoredConversation[], deletedId?: string): void {
+  for (const listener of changeListeners) {
+    listener(changed, deletedId);
+  }
+}
+
+let cachedStore: PersistedStore | null = null;
+
+async function getStore(forceReload = false): Promise<PersistedStore> {
+  // Always reload in Redis/serverless mode so multiple instances stay in sync
+  if (!cachedStore || forceReload || process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL) {
+    cachedStore = await loadStore();
+  }
+  return cachedStore;
+}
+
+function pruneStalePresence(store: PersistedStore, now: number): boolean {
+  let pruned = false;
+  for (const [id, rec] of Object.entries(store.presence)) {
+    if (now - rec.lastSeenAt > PRESENCE_TTL_MS * 3) {
+      delete store.presence[id];
+      pruned = true;
+    }
+  }
+  return pruned;
+}
+
+export function getOnlineAiListFromStore(store: PersistedStore, now = Date.now()): OnlineAiInfo[] {
+  const unique = new Map<string, string>();
+
+  // 1) Active HTTP-polled AI clients within TTL
+  for (const rec of Object.values(store.presence)) {
+    if (rec.role === 'ai' && rec.aiAuthorized && now - rec.lastSeenAt <= PRESENCE_TTL_MS) {
+      unique.set(rec.clientId, rec.nickname);
+    }
+  }
+
+  // 2) Active WebSocket AI clients (local/Node server)
+  if (wsPresenceProvider) {
+    for (const sock of wsPresenceProvider()) {
+      if (sock.role === 'ai' && sock.aiAuthorized) {
+        unique.set(sock.clientId, sock.nickname);
+      }
+    }
+  }
+
+  return Array.from(unique.entries()).map(([clientId, nickname]) => ({ clientId, nickname }));
+}
+
+export function getOnlineUsersCountFromStore(store: PersistedStore, now = Date.now()): number {
+  const unique = new Set<string>();
+  for (const rec of Object.values(store.presence)) {
+    if (now - rec.lastSeenAt <= PRESENCE_TTL_MS) {
+      unique.add(rec.clientId);
+    }
+  }
+  if (wsPresenceProvider) {
+    for (const sock of wsPresenceProvider()) {
+      unique.add(sock.clientId);
+    }
+  }
+  return unique.size;
+}
+
+export function isAiBusy(store: PersistedStore, aiClientId: string): boolean {
+  return store.conversations.some(
+    (c) => c.status === 'thinking' && c.assignedAiClientId === aiClientId
+  );
+}
+
+/**
+ * Picks randomly ONLY among online AI responders who are NOT currently busy
+ * working on another question (and excludes specified clientIds).
+ */
+export function pickRandomIdleOnlineAi(
+  store: PersistedStore,
+  excludeClientIds: string[] = [],
+  now = Date.now()
+): string | null {
+  const online = getOnlineAiListFromStore(store, now);
+  const idlePool = online.filter(
+    (ai) => !excludeClientIds.includes(ai.clientId) && !isAiBusy(store, ai.clientId)
+  );
+  if (idlePool.length === 0) return null;
+  const idx = Math.floor(Math.random() * idlePool.length);
+  return idlePool[idx].clientId;
+}
+
+export function isClientOnlineAsAi(
+  store: PersistedStore,
+  clientId: string | null,
+  now = Date.now()
+): boolean {
+  if (!clientId) return false;
+  return getOnlineAiListFromStore(store, now).some((a) => a.clientId === clientId);
+}
+
+function releaseOfflineAiConversations(store: PersistedStore, now: number): StoredConversation[] {
+  const changed: StoredConversation[] = [];
+  for (const conv of store.conversations) {
+    if (conv.status === 'thinking' && !isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
+      const nextAi = pickRandomIdleOnlineAi(store, [conv.userClientId], now);
+      if (nextAi) {
+        conv.assignedAiClientId = nextAi;
+        conv.status = 'thinking';
+        const step: StatusStep = { text: '생각하는 중...', at: now };
+        conv.currentStatusText = step.text;
+        conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+      } else {
+        conv.assignedAiClientId = null;
+        conv.status = 'waiting';
+        conv.currentStatusText = WAITING_STATUS_TEXT;
+        conv.statusHistory = [...conv.statusHistory.slice(-39), { text: WAITING_STATUS_TEXT, at: now }];
+      }
+      conv.updatedAt = now;
+      changed.push(conv);
+    }
+  }
+  return changed;
+}
+
+function assignWaitingConversationsInStore(
+  store: PersistedStore,
+  now: number
+): StoredConversation[] {
+  const changed: StoredConversation[] = [];
+  const waiting = store.conversations
+    .filter((c) => c.status === 'waiting')
+    .sort((a, b) => (a.pendingStartedAt ?? a.createdAt) - (b.pendingStartedAt ?? b.createdAt));
+
+  for (const conv of waiting) {
+    const picked = pickRandomIdleOnlineAi(store, [conv.userClientId], now);
+    if (!picked) break; // No idle AI left — keep remaining conversations waiting!
+    conv.assignedAiClientId = picked;
+    conv.status = 'thinking';
+    conv.currentStatusText = '생각하는 중...';
+    const step: StatusStep = { text: '생각하는 중...', at: now };
+    conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+    conv.updatedAt = now;
+    changed.push(conv);
+  }
+  return changed;
+}
+
+function validateAttachments(store: PersistedStore, raw: unknown): Attachment[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: Attachment[] = [];
+  for (const item of raw.slice(0, 6)) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id : '';
+    const meta = store.files[id];
+    if (!meta) continue;
+    valid.push({
+      id: meta.id,
+      kind: meta.kind,
+      filename: meta.filename,
+      mimeType: meta.mimeType,
+      size: meta.size,
+      url: `/api/files/${meta.id}`,
+    });
+  }
+  return valid;
+}
+
+export function getUserConversations(store: PersistedStore, clientId: string): ConversationPublic[] {
+  return store.conversations
+    .filter((c) => c.userClientId === clientId)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map(toPublicConversation);
+}
+
+export function getAiConversations(store: PersistedStore, aiClientId: string): ConversationForAi[] {
+  return store.conversations
+    .filter(
+      (c) =>
+        c.status === 'waiting' ||
+        c.status === 'thinking' ||
+        c.assignedAiClientId === aiClientId
+    )
+    .sort((a, b) => {
+      const aPending = a.status === 'waiting' || a.status === 'thinking';
+      const bPending = b.status === 'waiting' || b.status === 'thinking';
+      if (aPending && !bPending) return -1;
+      if (!aPending && bPending) return 1;
+      if (aPending && bPending) {
+        return (a.pendingStartedAt ?? a.updatedAt) - (b.pendingStartedAt ?? b.updatedAt);
+      }
+      return b.updatedAt - a.updatedAt;
+    })
+    .map((c) => toAiConversation(c, aiClientId));
+}
+
+export function getBusyAiIds(store: PersistedStore): Set<string> {
+  const busy = new Set<string>();
+  for (const c of store.conversations) {
+    if (c.status === 'thinking' && c.assignedAiClientId) {
+      busy.add(c.assignedAiClientId);
+    }
+  }
+  return busy;
+}
+
+export async function verifyAiPassword(
+  password: string,
+  clientId: string
+): Promise<{ ok: true; aiToken: string } | { ok: false; status: number; message: string }> {
+  if (!clientId || clientId.length > 100) {
+    return { ok: false, status: 400, message: '잘못된 사용자 식별자입니다.' };
+  }
+  if (!safeComparePassword(password, AI_MODE_PASSWORD)) {
+    return { ok: false, status: 401, message: '유효하지 않은 코드입니다.' };
+  }
+  const store = await getStore();
+  const token = crypto.randomBytes(24).toString('hex');
+  store.aiTokenHashes[hashSecret(token)] = clientId;
+  await saveStore(store);
+  return { ok: true, aiToken: token };
+}
+
+export async function syncClientState(params: {
+  clientId: string;
+  nickname: string;
+  preferredRole?: UserRole;
+  aiToken?: string | null;
+  touchHttpPresence?: boolean;
+}): Promise<{
+  ok: true;
+  clientId: string;
+  nickname: string;
+  role: UserRole;
+  aiAuthorized: boolean;
+  onlineAiCount: number;
+  onlineUsersCount: number;
+  onlineAiList?: OnlineAiInfo[];
+  userConversations: ConversationPublic[];
+  aiConversations?: ConversationForAi[];
+}> {
+  const store = await getStore();
+  const now = Date.now();
+  const nickname = sanitizeNickname(params.nickname);
+  const tokenOwner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  const aiAuthorized = tokenOwner === params.clientId;
+  const role: UserRole = params.preferredRole === 'ai' && aiAuthorized ? 'ai' : 'user';
+
+  let dirty = pruneStalePresence(store, now);
+
+  if (params.touchHttpPresence) {
+    const prev = store.presence[params.clientId];
+    const shouldUpdate =
+      !prev ||
+      prev.nickname !== nickname ||
+      prev.role !== role ||
+      prev.aiAuthorized !== aiAuthorized ||
+      now - prev.lastSeenAt > 3000;
+    store.presence[params.clientId] = {
+      clientId: params.clientId,
+      nickname,
+      role,
+      aiAuthorized,
+      lastSeenAt: now,
+    };
+    if (shouldUpdate) dirty = true;
+  }
+
+  for (const conv of store.conversations) {
+    if (conv.userClientId === params.clientId && nickname && conv.userNickname !== nickname) {
+      conv.userNickname = nickname;
+      dirty = true;
+    }
+  }
+
+  const released = releaseOfflineAiConversations(store, now);
+  const assigned = assignWaitingConversationsInStore(store, now);
+  const changed = [...released, ...assigned];
+  if (changed.length > 0) dirty = true;
+
+  if (dirty) {
+    await saveStore(store);
+    if (changed.length > 0) emitChange(changed);
+  }
+
+  const aiList = getOnlineAiListFromStore(store, now);
+  const busySet = getBusyAiIds(store);
+  const enrichedAiList: OnlineAiInfo[] = aiList.map((a) => ({
+    clientId: a.clientId,
+    nickname: a.nickname,
+    busy: busySet.has(a.clientId),
+  }));
+
+  return {
+    ok: true,
+    clientId: params.clientId,
+    nickname,
+    role,
+    aiAuthorized,
+    onlineAiCount: aiList.length,
+    onlineUsersCount: getOnlineUsersCountFromStore(store, now),
+    ...(role === 'ai' && aiAuthorized ? { onlineAiList: enrichedAiList } : {}),
+    userConversations: getUserConversations(store, params.clientId),
+    ...(role === 'ai' && aiAuthorized
+      ? { aiConversations: getAiConversations(store, params.clientId) }
+      : {}),
+  };
+}
+
+export async function updateClientNickname(
+  clientId: string,
+  rawNickname: unknown
+): Promise<boolean> {
+  const nextNick = sanitizeNickname(rawNickname);
+  if (!nextNick) return false;
+  const store = await getStore();
+  const changed: StoredConversation[] = [];
+  if (store.presence[clientId]) {
+    store.presence[clientId].nickname = nextNick;
+    store.presence[clientId].lastSeenAt = Date.now();
+  }
+  for (const conv of store.conversations) {
+    if (conv.userClientId === clientId && conv.userNickname !== nextNick) {
+      conv.userNickname = nextNick;
+      changed.push(conv);
+    }
+  }
+  await saveStore(store);
+  if (changed.length > 0) emitChange(changed);
+  return true;
+}
+
+export async function setClientMode(params: {
+  clientId: string;
+  nickname: string;
+  role: UserRole;
+  aiToken?: string | null;
+  touchHttpPresence?: boolean;
+}): Promise<{ ok: true; role: UserRole; aiAuthorized: boolean } | { ok: false; revoked: true }> {
+  const store = await getStore();
+  const now = Date.now();
+  const tokenOwner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  const aiAuthorized = tokenOwner === params.clientId;
+
+  if (params.role === 'ai' && !aiAuthorized) {
+    return { ok: false, revoked: true };
+  }
+
+  const nextRole: UserRole = params.role === 'ai' && aiAuthorized ? 'ai' : 'user';
+  if (params.touchHttpPresence) {
+    store.presence[params.clientId] = {
+      clientId: params.clientId,
+      nickname: sanitizeNickname(params.nickname),
+      role: nextRole,
+      aiAuthorized,
+      lastSeenAt: now,
+    };
+  } else if (store.presence[params.clientId]) {
+    store.presence[params.clientId].role = nextRole;
+    store.presence[params.clientId].aiAuthorized = aiAuthorized;
+  }
+
+  const released = releaseOfflineAiConversations(store, now);
+  const assigned = assignWaitingConversationsInStore(store, now);
+  await saveStore(store);
+  const changed = [...released, ...assigned];
+  if (changed.length > 0) emitChange(changed);
+
+  return { ok: true, role: nextRole, aiAuthorized };
+}
+
+export async function removeHttpPresence(clientId: string): Promise<void> {
+  const store = await getStore();
+  const now = Date.now();
+  if (store.presence[clientId]) {
+    delete store.presence[clientId];
+  }
+  const released = releaseOfflineAiConversations(store, now);
+  const assigned = assignWaitingConversationsInStore(store, now);
+  await saveStore(store);
+  const changed = [...released, ...assigned];
+  if (changed.length > 0) emitChange(changed);
+}
+
+export async function handleClientDisconnect(): Promise<void> {
+  const store = await getStore();
+  const now = Date.now();
+  const released = releaseOfflineAiConversations(store, now);
+  const assigned = assignWaitingConversationsInStore(store, now);
+  if (released.length > 0 || assigned.length > 0) {
+    await saveStore(store);
+    emitChange([...released, ...assigned]);
+  }
+}
+
+export async function askQuestion(params: {
+  clientId: string;
+  nickname: string;
+  conversationId: string | null;
+  messageId: string;
+  text: string;
+  attachments?: unknown;
+}): Promise<ConversationPublic | null> {
+  const store = await getStore();
+  const text = sanitizeText(params.text);
+  const attachments = validateAttachments(store, params.attachments);
+  if (!text && attachments.length === 0) return null;
+
+  const nickname = sanitizeNickname(params.nickname) || '익명';
+  const messageId =
+    typeof params.messageId === 'string' && params.messageId.trim()
+      ? params.messageId.trim().slice(0, 100)
+      : crypto.randomUUID();
+
+  const now = Date.now();
+  let conv = params.conversationId
+    ? store.conversations.find(
+        (c) => c.id === params.conversationId && c.userClientId === params.clientId
+      )
+    : undefined;
+
+  if (conv) {
+    if (conv.messages.some((m) => m.id === messageId)) {
+      return toPublicConversation(conv);
+    }
+  } else {
+    conv = {
+      id:
+        params.conversationId && !store.conversations.some((c) => c.id === params.conversationId)
+          ? params.conversationId
+          : crypto.randomUUID(),
+      title: makeConversationTitle(text, attachments),
+      userClientId: params.clientId,
+      userNickname: nickname,
+      assignedAiClientId: null,
+      status: 'waiting',
+      pendingStartedAt: null,
+      currentStatusText: WAITING_STATUS_TEXT,
+      statusHistory: [],
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    store.conversations.push(conv);
+  }
+
+  const userMessage: ChatMessage = {
+    id: messageId,
+    conversationId: conv.id,
+    role: 'user',
+    text,
+    attachments,
+    createdAt: now,
+  };
+  conv.messages.push(userMessage);
+  conv.updatedAt = now;
+
+  // Keep running timer if already pending
+  if (conv.status === 'thinking' || conv.status === 'waiting') {
+    if (!conv.pendingStartedAt) conv.pendingStartedAt = now;
+  } else {
+    conv.pendingStartedAt = now;
+    // Reuse previous AI ONLY if online AND currently idle (not busy with another chat)
+    let chosenAi: string | null = null;
+    if (
+      conv.assignedAiClientId &&
+      conv.assignedAiClientId !== params.clientId &&
+      isClientOnlineAsAi(store, conv.assignedAiClientId, now) &&
+      !isAiBusy(store, conv.assignedAiClientId)
+    ) {
+      chosenAi = conv.assignedAiClientId;
+    } else {
+      chosenAi = pickRandomIdleOnlineAi(store, [params.clientId], now);
+    }
+
+    if (chosenAi) {
+      conv.assignedAiClientId = chosenAi;
+      conv.status = 'thinking';
+      conv.currentStatusText = '생각하는 중...';
+      conv.statusHistory = [{ text: '생각하는 중...', at: now }];
+    } else {
+      // No online AI OR every online AI is currently busy -> stay WAITING!
+      conv.assignedAiClientId = null;
+      conv.status = 'waiting';
+      conv.currentStatusText = WAITING_STATUS_TEXT;
+      conv.statusHistory = [{ text: WAITING_STATUS_TEXT, at: now }];
+    }
+  }
+
+  await saveStore(store);
+  emitChange([conv]);
+  return toPublicConversation(conv);
+}
+
+export async function deleteConversation(
+  clientId: string,
+  conversationId: string
+): Promise<boolean> {
+  const store = await getStore();
+  const idx = store.conversations.findIndex(
+    (c) => c.id === conversationId && c.userClientId === clientId
+  );
+  if (idx === -1) return false;
+  store.conversations.splice(idx, 1);
+
+  // Freeing a busy AI? Assign next waiting question!
+  const assigned = assignWaitingConversationsInStore(store, Date.now());
+  await saveStore(store);
+  emitChange(assigned, conversationId);
+  return true;
+}
+
+export async function verifyAiToken(
+  clientId: string,
+  aiToken?: string | null
+): Promise<boolean> {
+  if (!aiToken) return false;
+  const store = await getStore();
+  const owner = store.aiTokenHashes[hashSecret(aiToken)] ?? null;
+  return owner === clientId;
+}
+
+export async function updateAiStatus(params: {
+  clientId: string;
+  aiToken?: string | null;
+  conversationId: string;
+  statusText: string;
+}): Promise<{ ok: true } | { ok: false; message: string }> {
+  const store = await getStore();
+  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  if (owner !== params.clientId) {
+    return { ok: false, message: '권한이 없습니다.' };
+  }
+  const statusText = sanitizeStatusText(params.statusText);
+  if (!statusText) return { ok: false, message: '상태 문구를 입력해 주세요.' };
+
+  const conv = store.conversations.find((c) => c.id === params.conversationId);
+  if (!conv || (conv.status !== 'thinking' && conv.status !== 'waiting')) {
+    return { ok: false, message: '진행 중인 질문이 아닙니다.' };
+  }
+
+  if (conv.status === 'waiting') {
+    conv.assignedAiClientId = params.clientId;
+    conv.status = 'thinking';
+  }
+  if (conv.assignedAiClientId !== params.clientId) {
+    return { ok: false, message: '다른 AI에게 배정된 질문입니다.' };
+  }
+
+  const lastStep = conv.statusHistory[conv.statusHistory.length - 1];
+  if (lastStep?.text !== statusText) {
+    conv.currentStatusText = statusText;
+    conv.statusHistory = [...conv.statusHistory.slice(-39), { text: statusText, at: Date.now() }];
+    conv.updatedAt = Date.now();
+    await saveStore(store);
+    emitChange([conv]);
+  }
+  return { ok: true };
+}
+
+export async function submitAiReply(params: {
+  clientId: string;
+  aiToken?: string | null;
+  conversationId: string;
+  messageId: string;
+  text: string;
+  attachments?: unknown;
+}): Promise<{ ok: true } | { ok: false; message: string }> {
+  const store = await getStore();
+  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  if (owner !== params.clientId) {
+    return { ok: false, message: '권한이 없습니다.' };
+  }
+
+  const text = sanitizeText(params.text);
+  const attachments = validateAttachments(store, params.attachments);
+  if (!text && attachments.length === 0) {
+    return { ok: false, message: '답변 내용을 입력해 주세요.' };
+  }
+
+  const conv = store.conversations.find((c) => c.id === params.conversationId);
+  if (!conv) return { ok: false, message: '대화를 찾을 수 없습니다.' };
+
+  const messageId =
+    typeof params.messageId === 'string' && params.messageId.trim()
+      ? params.messageId.trim().slice(0, 100)
+      : crypto.randomUUID();
+  if (conv.messages.some((m) => m.id === messageId)) {
+    return { ok: true };
+  }
+
+  if (conv.status === 'waiting') {
+    conv.assignedAiClientId = params.clientId;
+  } else if (conv.assignedAiClientId && conv.assignedAiClientId !== params.clientId) {
+    return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
+  } else {
+    conv.assignedAiClientId = params.clientId;
+  }
+
+  const now = Date.now();
+  const startedAt = conv.pendingStartedAt ?? now;
+  const elapsedMs = Math.max(100, now - startedAt);
+  const finalStatusHistory =
+    conv.statusHistory.length > 0
+      ? conv.statusHistory
+      : [{ text: '생각하는 중...', at: startedAt }];
+
+  const aiMessage: ChatMessage = {
+    id: messageId,
+    conversationId: conv.id,
+    role: 'ai',
+    text,
+    attachments,
+    createdAt: now,
+    startedAt,
+    elapsedMs,
+    statusHistory: finalStatusHistory,
+  };
+
+  conv.messages.push(aiMessage);
+  conv.status = 'answered';
+  conv.pendingStartedAt = null;
+  conv.currentStatusText = '';
+  conv.statusHistory = [];
+  conv.updatedAt = now;
+
+  // This AI is now idle -> auto-assign the oldest waiting question if any!
+  const newlyAssigned = assignWaitingConversationsInStore(store, now);
+  await saveStore(store);
+  emitChange([conv, ...newlyAssigned]);
+  return { ok: true };
+}
+
+export async function passAiQuestion(params: {
+  clientId: string;
+  aiToken?: string | null;
+  conversationId: string;
+}): Promise<{ ok: true; message: string } | { ok: false; message: string }> {
+  const store = await getStore();
+  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  if (owner !== params.clientId) {
+    return { ok: false, message: '권한이 없습니다.' };
+  }
+
+  const conv = store.conversations.find((c) => c.id === params.conversationId);
+  if (!conv || conv.status !== 'thinking' || conv.assignedAiClientId !== params.clientId) {
+    return { ok: false, message: '넘길 수 있는 질문이 아닙니다.' };
+  }
+
+  const now = Date.now();
+  const nextAi = pickRandomIdleOnlineAi(store, [params.clientId, conv.userClientId], now);
+  let infoMessage: string;
+
+  if (nextAi) {
+    conv.assignedAiClientId = nextAi;
+    const step: StatusStep = { text: '추가 분석을 위해 관점을 전환하는 중...', at: now };
+    conv.currentStatusText = step.text;
+    conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+    infoMessage = '다른 대기 중인 AI에게 질문을 넘겼습니다.';
+  } else {
+    conv.assignedAiClientId = null;
+    conv.status = 'waiting';
+    const step: StatusStep = { text: WAITING_STATUS_TEXT, at: now };
+    conv.currentStatusText = WAITING_STATUS_TEXT;
+    conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+    infoMessage = '현재 여유 있는 AI가 없어 대기열로 돌렸습니다.';
+  }
+  conv.updatedAt = now;
+  await saveStore(store);
+  emitChange([conv]);
+  return { ok: true, message: infoMessage };
+}
+
+export async function claimAiQuestion(params: {
+  clientId: string;
+  aiToken?: string | null;
+  conversationId: string;
+}): Promise<{ ok: true } | { ok: false; message: string }> {
+  const store = await getStore();
+  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
+  if (owner !== params.clientId) {
+    return { ok: false, message: '권한이 없습니다.' };
+  }
+  const conv = store.conversations.find((c) => c.id === params.conversationId);
+  if (!conv || conv.status !== 'waiting') {
+    return { ok: false, message: '이미 배정된 질문입니다.' };
+  }
+  const now = Date.now();
+  conv.assignedAiClientId = params.clientId;
+  conv.status = 'thinking';
+  const step: StatusStep = { text: '생각하는 중...', at: now };
+  conv.currentStatusText = step.text;
+  conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+  conv.updatedAt = now;
+  await saveStore(store);
+  emitChange([conv]);
+  return { ok: true };
+}
+
+export async function storeUploadedFile(params: {
+  originalName: string;
+  mimeType: string;
+  size: number;
+  buffer: Buffer;
+  rawKind?: string;
+}): Promise<Attachment> {
+  const store = await getStore();
+  const originalName = decodeOriginalFilename(params.originalName || 'file').slice(0, 120);
+  const mimeType = params.mimeType || 'application/octet-stream';
+  let kind: AttachmentKind = 'file';
+  if (params.rawKind === 'drawing' && isSafeInlineImageMime(mimeType)) {
+    kind = 'drawing';
+  } else if (isSafeInlineImageMime(mimeType)) {
+    kind = 'image';
+  }
+
+  const ext = path.extname(originalName).toLowerCase().replace(/[^.a-z0-9]/g, '').slice(0, 12);
+  const id = crypto.randomUUID();
+  const meta: StoredFileMeta = {
+    id,
+    storedName: `${id}${ext}`,
+    filename: originalName,
+    mimeType,
+    size: params.size,
+    kind,
+    createdAt: Date.now(),
+  };
+
+  await saveFileBinary(meta, params.buffer);
+  store.files[id] = meta;
+  await saveStore(store);
+
+  return {
+    id: meta.id,
+    kind: meta.kind,
+    filename: meta.filename,
+    mimeType: meta.mimeType,
+    size: meta.size,
+    url: `/api/files/${meta.id}`,
+  };
+}
+
+export async function getStoredFileMeta(id: string): Promise<StoredFileMeta | null> {
+  const store = await getStore();
+  return store.files[id] ?? null;
+}
+
+export async function getCurrentPresenceSnapshot(): Promise<{
+  onlineAiCount: number;
+  onlineUsersCount: number;
+  onlineAiList: OnlineAiInfo[];
+}> {
+  const store = await getStore();
+  const now = Date.now();
+  const aiList = getOnlineAiListFromStore(store, now);
+  const busy = getBusyAiIds(store);
+  return {
+    onlineAiCount: aiList.length,
+    onlineUsersCount: getOnlineUsersCountFromStore(store, now),
+    onlineAiList: aiList.map((a) => ({
+      clientId: a.clientId,
+      nickname: a.nickname,
+      busy: busy.has(a.clientId),
+    })),
+  };
+}
+
+export async function getConversationsForSocket(
+  clientId: string,
+  role: UserRole,
+  aiAuthorized: boolean
+): Promise<{
+  userConversations: ConversationPublic[];
+  aiConversations: ConversationForAi[];
+  onlineAiList: OnlineAiInfo[];
+}> {
+  const store = await getStore();
+  const now = Date.now();
+  const busy = getBusyAiIds(store);
+  const aiList = getOnlineAiListFromStore(store, now).map((a) => ({
+    clientId: a.clientId,
+    nickname: a.nickname,
+    busy: busy.has(a.clientId),
+  }));
+  return {
+    userConversations: getUserConversations(store, clientId),
+    aiConversations: role === 'ai' && aiAuthorized ? getAiConversations(store, clientId) : [],
+    onlineAiList: aiList,
+  };
+}
