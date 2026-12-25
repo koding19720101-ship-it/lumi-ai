@@ -334,9 +334,10 @@ export function getAiConversations(store: PersistedStore, aiClientId: string): C
   return store.conversations
     .filter(
       (c) =>
-        c.status === 'waiting' ||
-        c.status === 'thinking' ||
-        c.assignedAiClientId === aiClientId
+        c.userClientId !== aiClientId &&
+        (c.status === 'waiting' ||
+          c.status === 'thinking' ||
+          c.assignedAiClientId === aiClientId)
     )
     .sort((a, b) => {
       const aPending = a.status === 'waiting' || a.status === 'thinking';
@@ -695,6 +696,9 @@ export async function updateAiStatus(params: {
   if (!conv || (conv.status !== 'thinking' && conv.status !== 'waiting')) {
     return { ok: false, message: '진행 중인 질문이 아닙니다.' };
   }
+  if (conv.userClientId === params.clientId) {
+    return { ok: false, message: '자신의 질문에는 상태를 변경할 수 없습니다.' };
+  }
 
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
@@ -737,6 +741,9 @@ export async function submitAiReply(params: {
 
   const conv = store.conversations.find((c) => c.id === params.conversationId);
   if (!conv) return { ok: false, message: '대화를 찾을 수 없습니다.' };
+  if (conv.userClientId === params.clientId) {
+    return { ok: false, message: '자신의 질문에는 직접 답변할 수 없습니다.' };
+  }
 
   const messageId =
     typeof params.messageId === 'string' && params.messageId.trim()
@@ -841,6 +848,9 @@ export async function claimAiQuestion(params: {
   const conv = store.conversations.find((c) => c.id === params.conversationId);
   if (!conv || conv.status !== 'waiting') {
     return { ok: false, message: '이미 배정된 질문입니다.' };
+  }
+  if (conv.userClientId === params.clientId) {
+    return { ok: false, message: '자신의 질문은 직접 맡을 수 없습니다.' };
   }
   const now = Date.now();
   conv.assignedAiClientId = params.clientId;

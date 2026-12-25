@@ -567,9 +567,17 @@ export default function App() {
     [userConversations, activeConvId]
   );
 
+  const visibleAiConversations = useMemo(
+    () => aiConversations.filter((c) => c.userClientId !== clientId),
+    [aiConversations, clientId]
+  );
+
   const aiPendingCount = useMemo(
-    () => aiConversations.filter((c) => c.status === 'waiting' || (c.status === 'thinking' && c.isAssignedToMe)).length,
-    [aiConversations]
+    () =>
+      visibleAiConversations.filter(
+        (c) => c.status === 'waiting' || (c.status === 'thinking' && c.isAssignedToMe)
+      ).length,
+    [visibleAiConversations]
   );
 
   if (!nickname) {
@@ -798,7 +806,7 @@ export default function App() {
         {/* Active View */}
         {role === 'ai' ? (
           <AiWorkbenchView
-            conversations={aiConversations}
+            conversations={visibleAiConversations}
             onlineAiList={onlineAiList}
             myClientId={clientId}
             onUpdateStatus={(conversationId, statusText) =>

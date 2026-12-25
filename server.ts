@@ -77,7 +77,7 @@ onStoreChange((changedConversations, deletedId) => {
       if (info.clientId === conv.userClientId) {
         send(info.ws, { type: 'user:conversation:upsert', conversation: publicView });
       }
-      if (info.role === 'ai' && info.aiAuthorized) {
+      if (info.role === 'ai' && info.aiAuthorized && info.clientId !== conv.userClientId) {
         const shouldSee =
           conv.status === 'waiting' ||
           conv.status === 'thinking' ||
