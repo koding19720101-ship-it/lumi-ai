@@ -13,7 +13,7 @@ export function ElapsedTimer({ startedAt, className = '' }: ElapsedTimerProps) {
     setNow(Date.now());
     const id = window.setInterval(() => {
       setNow(Date.now());
-    }, 100);
+    }, 500);
     return () => window.clearInterval(id);
   }, [startedAt]);
 

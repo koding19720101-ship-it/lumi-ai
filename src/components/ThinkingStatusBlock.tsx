@@ -64,8 +64,8 @@ export function ThinkingStatusBlock({
     );
   }
 
-  // Completed reply summary (like ChatGPT "Thought for 14.2 seconds")
-  const totalLabel = elapsedMs !== undefined ? formatElapsed(elapsedMs) : '0.1초';
+  // Completed reply summary (like ChatGPT "Thought for 14 seconds")
+  const totalLabel = elapsedMs !== undefined ? formatElapsed(elapsedMs) : '0초';
   return (
     <div className="mb-2">
       <button

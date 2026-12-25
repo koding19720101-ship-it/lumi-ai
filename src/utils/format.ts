@@ -1,11 +1,10 @@
 export function formatElapsed(ms: number): string {
-  const safeMs = Math.max(0, ms);
-  const totalSeconds = safeMs / 1000;
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
   if (totalSeconds < 60) {
-    return `${totalSeconds.toFixed(1)}초`;
+    return `${totalSeconds}초`;
   }
   const mins = Math.floor(totalSeconds / 60);
-  const secs = Math.floor(totalSeconds % 60);
+  const secs = totalSeconds % 60;
   if (mins < 60) {
     return `${mins}분 ${String(secs).padStart(2, '0')}초`;
   }
