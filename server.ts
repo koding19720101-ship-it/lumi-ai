@@ -22,6 +22,7 @@ import {
   syncClientState,
   toAiConversation,
   toPublicConversation,
+  touchAiHeartbeat,
   updateAiStatus,
   updateClientNickname,
   verifyAiToken,
@@ -304,7 +305,14 @@ wss.on('connection', (ws: WebSocket) => {
     if (info) {
       void (async () => {
         if (info.role === 'ai') {
-          await handleClientDisconnect();
+          // Wait grace period before releasing so a brief reconnect never steals an active question
+          const timer = setTimeout(() => {
+            void (async () => {
+              await handleClientDisconnect();
+              await broadcastPresence();
+            })();
+          }, 62_000);
+          timer.unref?.();
         }
         await broadcastPresence();
       })();
@@ -367,16 +375,19 @@ async function startServer() {
   }
 
   const keepAliveTimer = setInterval(() => {
-    for (const [sock] of clients.entries()) {
+    for (const [sock, info] of clients.entries()) {
       if (sock.readyState === WebSocket.OPEN) {
         try {
           sock.ping();
+          if (info.role === 'ai' && info.aiAuthorized) {
+            void touchAiHeartbeat(info.clientId, info.nickname);
+          }
         } catch {
           // ignore
         }
       }
     }
-  }, 25_000);
+  }, 20_000);
   keepAliveTimer.unref?.();
 
   server.listen(PORT, '0.0.0.0', () => {

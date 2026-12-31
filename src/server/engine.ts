@@ -21,7 +21,8 @@ import {
 
 export const AI_MODE_PASSWORD = process.env.AI_MODE_PASSWORD || 'lumi1234';
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
-export const PRESENCE_TTL_MS = 12_000; // 12 seconds for HTTP polling clients
+export const PRESENCE_TTL_MS = 45_000; // 45s TTL so throttled tabs/drawing never drop AI presence
+export const AI_REASSIGN_GRACE_MS = 60_000; // Wait 60s before stealing an active chat on network blip
 export const WAITING_STATUS_TEXT = '대기 중...';
 
 function deriveSigningKey(secret: string): Buffer {
@@ -316,26 +317,50 @@ export function isClientOnlineAsAi(
   return getOnlineAiListFromStore(store, now).some((a) => a.clientId === clientId);
 }
 
-function releaseOfflineAiConversations(store: PersistedStore, now: number): StoredConversation[] {
+function releaseOfflineAiConversations(
+  store: PersistedStore,
+  now: number,
+  explicitlyExitedAiIds: Set<string> = new Set()
+): StoredConversation[] {
   const changed: StoredConversation[] = [];
+  const onlineSet = new Set(getOnlineAiListFromStore(store, now).map((a) => a.clientId));
+
   for (const conv of store.conversations) {
-    if (conv.status === 'thinking' && !isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
-      const nextAi = pickRandomIdleOnlineAi(store, [conv.userClientId], now);
-      if (nextAi) {
-        conv.assignedAiClientId = nextAi;
-        conv.status = 'thinking';
-        const step: StatusStep = { text: '생각하는 중...', at: now };
-        conv.currentStatusText = step.text;
-        conv.statusHistory = [...conv.statusHistory.slice(-39), step];
-      } else {
-        conv.assignedAiClientId = null;
-        conv.status = 'waiting';
-        conv.currentStatusText = WAITING_STATUS_TEXT;
-        conv.statusHistory = [...conv.statusHistory.slice(-39), { text: WAITING_STATUS_TEXT, at: now }];
+    if (conv.status !== 'thinking' || !conv.assignedAiClientId) continue;
+
+    const ownerId = conv.assignedAiClientId;
+    const explicitlyLeft = explicitlyExitedAiIds.has(ownerId);
+    const isOnlineNow = onlineSet.has(ownerId);
+    if (isOnlineNow && !explicitlyLeft) continue;
+
+    // On unexpected disconnect/blip, wait a full grace period before taking the question away
+    if (!explicitlyLeft) {
+      const lastSeen = store.presence[ownerId]?.lastSeenAt ?? 0;
+      const lastConvActivity = conv.updatedAt ?? conv.pendingStartedAt ?? 0;
+      const referenceTime = Math.max(lastSeen, lastConvActivity);
+      if (now - referenceTime < AI_REASSIGN_GRACE_MS) {
+        continue;
       }
-      conv.updatedAt = now;
-      changed.push(conv);
     }
+
+    const nextAi = pickRandomIdleOnlineAi(store, [conv.userClientId, ownerId], now);
+    if (nextAi) {
+      conv.assignedAiClientId = nextAi;
+      conv.status = 'thinking';
+      const step: StatusStep = { text: '생각하는 중...', at: now };
+      conv.currentStatusText = step.text;
+      conv.statusHistory = [...conv.statusHistory.slice(-39), step];
+    } else {
+      conv.assignedAiClientId = null;
+      conv.status = 'waiting';
+      conv.currentStatusText = WAITING_STATUS_TEXT;
+      conv.statusHistory = [
+        ...conv.statusHistory.slice(-39),
+        { text: WAITING_STATUS_TEXT, at: now },
+      ];
+    }
+    conv.updatedAt = now;
+    changed.push(conv);
   }
   return changed;
 }
@@ -564,21 +589,23 @@ export async function setClientMode(params: {
     return { ok: false, revoked: true };
   }
 
+  const prevRole = store.presence[params.clientId]?.role;
   const nextRole: UserRole = params.role === 'ai' && aiAuthorized ? 'ai' : 'user';
-  if (params.touchHttpPresence) {
-    store.presence[params.clientId] = {
-      clientId: params.clientId,
-      nickname: sanitizeNickname(params.nickname),
-      role: nextRole,
-      aiAuthorized,
-      lastSeenAt: now,
-    };
-  } else if (store.presence[params.clientId]) {
-    store.presence[params.clientId].role = nextRole;
-    store.presence[params.clientId].aiAuthorized = aiAuthorized;
+  store.presence[params.clientId] = {
+    clientId: params.clientId,
+    nickname: sanitizeNickname(params.nickname) || store.presence[params.clientId]?.nickname || '',
+    role: nextRole,
+    aiAuthorized,
+    lastSeenAt: now,
+  };
+
+  // Only immediately release when the AI intentionally exits AI mode back to user mode
+  const explicitExit = new Set<string>();
+  if (nextRole === 'user' && (prevRole === 'ai' || !params.touchHttpPresence)) {
+    explicitExit.add(params.clientId);
   }
 
-  const released = releaseOfflineAiConversations(store, now);
+  const released = releaseOfflineAiConversations(store, now, explicitExit);
   const assigned = assignWaitingConversationsInStore(store, now);
   await saveStore(store);
   const changed = [...released, ...assigned];
@@ -593,11 +620,20 @@ export async function removeHttpPresence(clientId: string): Promise<void> {
   if (store.presence[clientId]) {
     delete store.presence[clientId];
   }
-  const released = releaseOfflineAiConversations(store, now);
+  const released = releaseOfflineAiConversations(store, now, new Set([clientId]));
   const assigned = assignWaitingConversationsInStore(store, now);
   await saveStore(store);
   const changed = [...released, ...assigned];
   if (changed.length > 0) emitChange(changed);
+}
+
+export async function touchAiHeartbeat(clientId: string, nickname: string): Promise<void> {
+  const store = await getStore();
+  const existing = store.presence[clientId];
+  if (existing && existing.role === 'ai') {
+    existing.lastSeenAt = Date.now();
+    if (nickname) existing.nickname = sanitizeNickname(nickname);
+  }
 }
 
 export async function handleClientDisconnect(): Promise<void> {
@@ -761,9 +797,17 @@ export async function updateAiStatus(params: {
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
     conv.status = 'thinking';
+  } else if (conv.assignedAiClientId !== params.clientId) {
+    // Allow taking over if the previously assigned AI is no longer actually online
+    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, Date.now())) {
+      conv.assignedAiClientId = params.clientId;
+    } else {
+      return { ok: false, message: '다른 AI에게 배정된 질문입니다.' };
+    }
   }
-  if (conv.assignedAiClientId !== params.clientId) {
-    return { ok: false, message: '다른 AI에게 배정된 질문입니다.' };
+
+  if (store.presence[params.clientId]) {
+    store.presence[params.clientId].lastSeenAt = Date.now();
   }
 
   const lastStep = conv.statusHistory[conv.statusHistory.length - 1];
@@ -813,9 +857,18 @@ export async function submitAiReply(params: {
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
   } else if (conv.assignedAiClientId && conv.assignedAiClientId !== params.clientId) {
-    return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
+    // If previous assignee is offline/ghost, let this active AI complete the reply seamlessly
+    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, Date.now())) {
+      conv.assignedAiClientId = params.clientId;
+    } else {
+      return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
+    }
   } else {
     conv.assignedAiClientId = params.clientId;
+  }
+
+  if (store.presence[params.clientId]) {
+    store.presence[params.clientId].lastSeenAt = Date.now();
   }
 
   const now = Date.now();

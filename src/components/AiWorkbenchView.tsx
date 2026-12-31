@@ -100,11 +100,14 @@ export function AiWorkbenchView({
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeConv?.messages.length, activeConv?.id]);
 
-  // Clear draft attachments when switching conversations
-  useEffect(() => {
-    setAttachments([]);
-    setReplyText('');
-  }, [selectedId]);
+  // Clear draft attachments only when user explicitly clicks a different conversation
+  const handleSelectConversation = (convId: string) => {
+    if (convId !== selectedId) {
+      setAttachments([]);
+      setReplyText('');
+      setSelectedId(convId);
+    }
+  };
 
   const canControlActive =
     activeConv &&
@@ -175,7 +178,7 @@ export function AiWorkbenchView({
       <button
         key={conv.id}
         type="button"
-        onClick={() => setSelectedId(conv.id)}
+        onClick={() => handleSelectConversation(conv.id)}
         className={`w-full rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer ${
           active
             ? 'border-[#EA580C] bg-[#FFF5ED]'
