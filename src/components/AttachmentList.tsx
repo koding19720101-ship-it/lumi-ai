@@ -64,7 +64,7 @@ export function AttachmentList({ attachments, align = 'left' }: AttachmentListPr
                 <div className="flex items-center justify-between gap-2 border-t border-[#F4E6DC] bg-[#FFFCFA] px-2.5 py-1.5 text-left text-[11px] text-[#6E5A4F]">
                   <span className="flex items-center gap-1 truncate max-w-[200px]">
                     <ImageIcon className="h-3 w-3 shrink-0 text-[#EA580C]" />
-                    <span className="truncate">{img.kind === 'drawing' ? '손그림 답변' : img.filename}</span>
+                    <span className="truncate">{img.kind === 'drawing' ? '생성된 이미지' : img.filename}</span>
                   </span>
                   <span className="shrink-0 font-mono tabular-nums">{formatFileSize(img.size)}</span>
                 </div>
@@ -137,7 +137,7 @@ export function AttachmentList({ attachments, align = 'left' }: AttachmentListPr
           >
             <div className="flex items-center justify-between gap-4 border-b border-[#F0DCD0] px-4 py-3">
               <span className="truncate text-sm font-medium text-[#261912]">
-                {lightboxImage.kind === 'drawing' ? '루미AI 손그림' : lightboxImage.filename}
+                {lightboxImage.kind === 'drawing' ? '루미AI 이미지' : lightboxImage.filename}
               </span>
               <div className="flex items-center gap-2 shrink-0">
                 <a

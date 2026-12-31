@@ -159,7 +159,7 @@ export function AiWorkbenchView({
   };
 
   const handleDrawingAttach = async (blob: Blob) => {
-    const file = new File([blob], `lumi-drawing-${Date.now()}.png`, { type: 'image/png' });
+    const file = new File([blob], `lumi-image-${Date.now()}.png`, { type: 'image/png' });
     setUploading(true);
     const uploaded = await onUploadFile(file, 'drawing');
     setUploading(false);
@@ -428,7 +428,7 @@ export function AiWorkbenchView({
                         className="inline-flex items-center gap-2 rounded-lg border border-[#EBD5C7] bg-[#FFF9F4] px-2.5 py-1.5 text-xs text-[#261912]"
                       >
                         <span className="max-w-[160px] truncate font-medium">
-                          {att.kind === 'drawing' ? '손그림.png' : att.filename}
+                          {att.kind === 'drawing' ? '이미지.png' : att.filename}
                         </span>
                         <span className="font-mono text-[11px] text-[#856E61] tabular-nums">
                           {formatFileSize(att.size)}
