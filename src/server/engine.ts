@@ -24,6 +24,57 @@ export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
 export const PRESENCE_TTL_MS = 12_000; // 12 seconds for HTTP polling clients
 export const WAITING_STATUS_TEXT = '대기 중...';
 
+function deriveSigningKey(secret: string): Buffer {
+  return crypto.createHash('sha256').update(`lumi-ai-token-v1:${secret}`).digest();
+}
+
+function signAiToken(clientId: string): string {
+  const payload = Buffer.from(clientId, 'utf-8').toString('base64url');
+  const issuedAt = String(Date.now());
+  const data = `${payload}.${issuedAt}`;
+  const sig = crypto
+    .createHmac('sha256', deriveSigningKey(AI_MODE_PASSWORD))
+    .update(data)
+    .digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifySignedAiToken(token: string, expectedClientId: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const [payload, issuedAt, sig] = parts;
+  if (!payload || !issuedAt || !sig) return false;
+
+  const data = `${payload}.${issuedAt}`;
+  const expectedSig = crypto
+    .createHmac('sha256', deriveSigningKey(AI_MODE_PASSWORD))
+    .update(data)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length) return false;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return false;
+
+  try {
+    const decodedClientId = Buffer.from(payload, 'base64url').toString('utf-8');
+    return decodedClientId === expectedClientId;
+  } catch {
+    return false;
+  }
+}
+
+function isTokenValidForClient(
+  store: PersistedStore,
+  clientId: string,
+  aiToken?: string | null
+): boolean {
+  if (!aiToken || !clientId) return false;
+  if (verifySignedAiToken(aiToken, clientId)) return true;
+  const legacyOwner = store.aiTokenHashes[hashSecret(aiToken)] ?? null;
+  return legacyOwner === clientId;
+}
+
 export function hashSecret(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
@@ -373,7 +424,7 @@ export async function verifyAiPassword(
     return { ok: false, status: 401, message: '유효하지 않은 코드입니다.' };
   }
   const store = await getStore();
-  const token = crypto.randomBytes(24).toString('hex');
+  const token = signAiToken(clientId);
   store.aiTokenHashes[hashSecret(token)] = clientId;
   await saveStore(store);
   return { ok: true, aiToken: token };
@@ -400,8 +451,7 @@ export async function syncClientState(params: {
   const store = await getStore();
   const now = Date.now();
   const nickname = sanitizeNickname(params.nickname);
-  const tokenOwner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  const aiAuthorized = tokenOwner === params.clientId;
+  const aiAuthorized = isTokenValidForClient(store, params.clientId, params.aiToken);
   const role: UserRole = params.preferredRole === 'ai' && aiAuthorized ? 'ai' : 'user';
 
   let dirty = pruneStalePresence(store, now);
@@ -497,8 +547,9 @@ export async function setClientMode(params: {
 }): Promise<{ ok: true; role: UserRole; aiAuthorized: boolean } | { ok: false; revoked: true }> {
   const store = await getStore();
   const now = Date.now();
-  const tokenOwner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  const aiAuthorized = tokenOwner === params.clientId;
+  const aiAuthorized =
+    isTokenValidForClient(store, params.clientId, params.aiToken) ||
+    (params.role === 'user' && Boolean(store.presence[params.clientId]?.aiAuthorized));
 
   if (params.role === 'ai' && !aiAuthorized) {
     return { ok: false, revoked: true };
@@ -674,8 +725,7 @@ export async function verifyAiToken(
 ): Promise<boolean> {
   if (!aiToken) return false;
   const store = await getStore();
-  const owner = store.aiTokenHashes[hashSecret(aiToken)] ?? null;
-  return owner === clientId;
+  return isTokenValidForClient(store, clientId, aiToken);
 }
 
 export async function updateAiStatus(params: {
@@ -685,8 +735,7 @@ export async function updateAiStatus(params: {
   statusText: string;
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   const store = await getStore();
-  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  if (owner !== params.clientId) {
+  if (!isTokenValidForClient(store, params.clientId, params.aiToken)) {
     return { ok: false, message: '권한이 없습니다.' };
   }
   const statusText = sanitizeStatusText(params.statusText);
@@ -728,8 +777,7 @@ export async function submitAiReply(params: {
   attachments?: unknown;
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   const store = await getStore();
-  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  if (owner !== params.clientId) {
+  if (!isTokenValidForClient(store, params.clientId, params.aiToken)) {
     return { ok: false, message: '권한이 없습니다.' };
   }
 
@@ -801,8 +849,7 @@ export async function passAiQuestion(params: {
   conversationId: string;
 }): Promise<{ ok: true; message: string } | { ok: false; message: string }> {
   const store = await getStore();
-  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  if (owner !== params.clientId) {
+  if (!isTokenValidForClient(store, params.clientId, params.aiToken)) {
     return { ok: false, message: '권한이 없습니다.' };
   }
 
@@ -841,8 +888,7 @@ export async function claimAiQuestion(params: {
   conversationId: string;
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   const store = await getStore();
-  const owner = params.aiToken ? store.aiTokenHashes[hashSecret(params.aiToken)] ?? null : null;
-  if (owner !== params.clientId) {
+  if (!isTokenValidForClient(store, params.clientId, params.aiToken)) {
     return { ok: false, message: '권한이 없습니다.' };
   }
   const conv = store.conversations.find((c) => c.id === params.conversationId);

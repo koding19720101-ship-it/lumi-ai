@@ -187,11 +187,12 @@ wss.on('connection', (ws: WebSocket) => {
       }
 
       case 'client:mode': {
+        const effectiveToken = event.aiToken ?? socketTokens.get(info) ?? null;
         const result = await setClientMode({
           clientId: info.clientId,
           nickname: info.nickname,
           role: event.role,
-          aiToken: event.aiToken,
+          aiToken: effectiveToken,
           touchHttpPresence: false,
         });
         if (!result.ok) {
@@ -200,9 +201,9 @@ wss.on('connection', (ws: WebSocket) => {
           return;
         }
         info.role = result.role;
-        info.aiAuthorized = result.aiAuthorized;
-        if (result.aiAuthorized && event.aiToken) {
-          socketTokens.set(info, event.aiToken);
+        info.aiAuthorized = result.aiAuthorized || (event.role === 'user' && info.aiAuthorized);
+        if (result.aiAuthorized && effectiveToken) {
+          socketTokens.set(info, effectiveToken);
         }
 
         // Re-sync after role flip so waiting questions auto-assign immediately

@@ -493,13 +493,15 @@ export default function App() {
 
   const handleNewChat = () => {
     setRole('user');
-    sendEvent({ type: 'client:mode', role: 'user' });
+    roleRef.current = 'user';
+    sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
     setActiveConvId(null);
     setMobileMenuOpen(false);
   };
 
   const handleSelectConversation = (convId: string) => {
     setRole('user');
+    roleRef.current = 'user';
     setActiveConvId(convId);
     setMobileMenuOpen(false);
   };
@@ -526,7 +528,8 @@ export default function App() {
   const handleSwitchRole = (nextRole: UserRole) => {
     if (nextRole === 'user') {
       setRole('user');
-      sendEvent({ type: 'client:mode', role: 'user' });
+      roleRef.current = 'user';
+      sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
       pushToast('info', '질문자 화면으로 전환했습니다.');
       return;
     }
