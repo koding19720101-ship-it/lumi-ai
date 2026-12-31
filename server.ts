@@ -366,6 +366,19 @@ async function startServer() {
     });
   }
 
+  const keepAliveTimer = setInterval(() => {
+    for (const [sock] of clients.entries()) {
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 25_000);
+  keepAliveTimer.unref?.();
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[LumiAI] Server listening on http://localhost:${PORT}`);
   });

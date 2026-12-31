@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { AttachmentKind, ChatMessage, ConversationStatus, StatusStep, UserRole } from '../types.js';
@@ -76,22 +77,29 @@ function ensureDirs(): void {
 
 async function redisCommand<T = unknown>(command: unknown[]): Promise<T | null> {
   if (!USE_REDIS) return null;
-  const res = await fetch(REDIS_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${REDIS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(command),
-  });
-  if (!res.ok) {
-    throw new Error(`Redis REST error: ${res.status}`);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(REDIS_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${REDIS_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(command),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Redis REST error: ${res.status}`);
+    }
+    const json = (await res.json()) as { result?: T; error?: string };
+    if (json.error) {
+      throw new Error(json.error);
+    }
+    return json.result ?? null;
+  } finally {
+    clearTimeout(timeout);
   }
-  const json = (await res.json()) as { result?: T; error?: string };
-  if (json.error) {
-    throw new Error(json.error);
-  }
-  return json.result ?? null;
 }
 
 export function isRedisConfigured(): boolean {
@@ -104,32 +112,9 @@ export function isVercelRuntime(): boolean {
 
 export async function loadStore(): Promise<PersistedStore> {
   if (USE_REDIS) {
-    try {
-      const raw = await redisCommand<string>(['GET', REDIS_STORE_KEY]);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<PersistedStore>;
-        return {
-          conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
-          files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
-          aiTokenHashes:
-            parsed.aiTokenHashes && typeof parsed.aiTokenHashes === 'object'
-              ? parsed.aiTokenHashes
-              : {},
-          presence:
-            parsed.presence && typeof parsed.presence === 'object' ? parsed.presence : {},
-        };
-      }
-      return createEmptyStore();
-    } catch (err) {
-      console.error('[LumiAI] Redis load failed, falling back to empty store:', err);
-      return createEmptyStore();
-    }
-  }
-
-  ensureDirs();
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    // Let errors propagate so caller never overwrites Redis with an empty store on transient failures
+    const raw = await redisCommand<string>(['GET', REDIS_STORE_KEY]);
+    if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedStore>;
       return {
         conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
@@ -142,30 +127,58 @@ export async function loadStore(): Promise<PersistedStore> {
           parsed.presence && typeof parsed.presence === 'object' ? parsed.presence : {},
       };
     }
-  } catch (err) {
-    console.error('[LumiAI] Failed to load store.json:', err);
+    return createEmptyStore();
+  }
+
+  ensureDirs();
+  if (fs.existsSync(STORE_PATH)) {
+    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedStore>;
+    return {
+      conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
+      files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
+      aiTokenHashes:
+        parsed.aiTokenHashes && typeof parsed.aiTokenHashes === 'object'
+          ? parsed.aiTokenHashes
+          : {},
+      presence:
+        parsed.presence && typeof parsed.presence === 'object' ? parsed.presence : {},
+    };
   }
   return createEmptyStore();
 }
 
-export async function saveStore(store: PersistedStore): Promise<void> {
-  if (USE_REDIS) {
-    try {
-      await redisCommand(['SET', REDIS_STORE_KEY, JSON.stringify(store)]);
-      return;
-    } catch (err) {
-      console.error('[LumiAI] Redis save failed:', err);
-    }
-  }
+let saveQueue: Promise<void> = Promise.resolve();
 
-  ensureDirs();
-  try {
-    const tmpPath = `${STORE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, STORE_PATH);
-  } catch (err) {
-    console.error('[LumiAI] Failed to save store.json:', err);
-  }
+export async function saveStore(store: PersistedStore): Promise<void> {
+  // Deep-snapshot JSON immediately so subsequent in-memory mutations don't mutate payload mid-write
+  const serialized = JSON.stringify(store, null, USE_REDIS ? 0 : 2);
+
+  const runWrite = async (): Promise<void> => {
+    if (USE_REDIS) {
+      await redisCommand(['SET', REDIS_STORE_KEY, serialized]);
+      return;
+    }
+
+    ensureDirs();
+    const uniqueSuffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    const tmpPath = `${STORE_PATH}.${uniqueSuffix}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, 'utf-8');
+      fs.renameSync(tmpPath, STORE_PATH);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  };
+
+  const next = saveQueue.then(runWrite, runWrite);
+  saveQueue = next.catch(() => undefined);
+  return next;
 }
 
 export async function saveFileBinary(
@@ -173,16 +186,12 @@ export async function saveFileBinary(
   buffer: Buffer
 ): Promise<void> {
   if (USE_REDIS) {
-    try {
-      await redisCommand([
-        'SET',
-        `${REDIS_FILE_PREFIX}${meta.id}`,
-        buffer.toString('base64'),
-      ]);
-      return;
-    } catch (err) {
-      console.error('[LumiAI] Redis file save failed:', err);
-    }
+    await redisCommand([
+      'SET',
+      `${REDIS_FILE_PREFIX}${meta.id}`,
+      buffer.toString('base64'),
+    ]);
+    return;
   }
 
   ensureDirs();

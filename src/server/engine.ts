@@ -219,9 +219,18 @@ function emitChange(changed: StoredConversation[], deletedId?: string): void {
 let cachedStore: PersistedStore | null = null;
 
 async function getStore(forceReload = false): Promise<PersistedStore> {
-  // Always reload in Redis/serverless mode so multiple instances stay in sync
-  if (!cachedStore || forceReload || process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL) {
-    cachedStore = await loadStore();
+  const useRedis = Boolean(
+    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL
+  );
+  if (!cachedStore || forceReload || useRedis) {
+    try {
+      cachedStore = await loadStore();
+    } catch (err) {
+      console.error('[LumiAI] Failed to load store, keeping last known snapshot:', err);
+      if (!cachedStore) {
+        throw err;
+      }
+    }
   }
   return cachedStore;
 }

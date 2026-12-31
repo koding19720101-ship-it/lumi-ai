@@ -32,11 +32,85 @@ const LS_NICKNAME = 'lumi_nickname_v1';
 const LS_AI_TOKEN = 'lumi_ai_token_v1';
 const LS_ROLE = 'lumi_role_v1';
 const LS_ACTIVE_CONV = 'lumi_active_conv_v1';
+const LS_USER_CONVS = 'lumi_user_convs_v1';
+const LS_DELETED_CONVS = 'lumi_deleted_convs_v1';
 
 interface ToastMessage {
   id: number;
   tone: 'info' | 'success' | 'error';
   message: string;
+}
+
+function loadCachedUserConvs(clientId: string): ConversationPublic[] {
+  try {
+    const raw = localStorage.getItem(LS_USER_CONVS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is ConversationPublic =>
+        Boolean(c && typeof c === 'object' && (c as ConversationPublic).userClientId === clientId)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function loadDeletedConvIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(LS_DELETED_CONVS);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? new Set(parsed.filter((id) => typeof id === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function mergeConversation(
+  existing: ConversationPublic,
+  incoming: ConversationPublic
+): ConversationPublic {
+  // Always keep every unique message (protects against stale reads dropping just-sent messages)
+  const msgMap = new Map<string, ConversationPublic['messages'][number]>();
+  for (const m of existing.messages) msgMap.set(m.id, m);
+  for (const m of incoming.messages) msgMap.set(m.id, m);
+  const mergedMessages = Array.from(msgMap.values()).sort((a, b) => a.createdAt - b.createdAt);
+
+  const incomingIsNewer = incoming.updatedAt >= existing.updatedAt;
+  const base = incomingIsNewer ? incoming : existing;
+  return {
+    ...base,
+    messages: mergedMessages,
+  };
+}
+
+function mergeServerUserConvs(
+  serverList: ConversationPublic[],
+  localList: ConversationPublic[],
+  deletedIds: Set<string>,
+  now: number
+): ConversationPublic[] {
+  const byId = new Map<string, ConversationPublic>();
+
+  for (const c of serverList) {
+    if (!deletedIds.has(c.id)) {
+      byId.set(c.id, c);
+    }
+  }
+
+  for (const local of localList) {
+    if (deletedIds.has(local.id)) continue;
+    const serverItem = byId.get(local.id);
+    if (serverItem) {
+      byId.set(local.id, mergeConversation(local, serverItem));
+    } else if (serverList.length === 0 || now - local.updatedAt < 60_000) {
+      // Keep locally saved conversations if server restarted empty OR message was sent moments ago
+      byId.set(local.id, local);
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function upsertByUpdated<T extends { id: string; updatedAt: number }>(list: T[], item: T): T[] {
@@ -75,7 +149,10 @@ export default function App() {
   });
   const [aiAuthorized, setAiAuthorized] = useState<boolean>(false);
 
-  const [userConversations, setUserConversations] = useState<ConversationPublic[]>([]);
+  const [userConversations, setUserConversations] = useState<ConversationPublic[]>(() => {
+    const id = localStorage.getItem(LS_CLIENT_ID);
+    return id ? loadCachedUserConvs(id) : [];
+  });
   const [aiConversations, setAiConversations] = useState<ConversationForAi[]>([]);
   const [onlineAiCount, setOnlineAiCount] = useState<number>(0);
   const [onlineAiList, setOnlineAiList] = useState<OnlineAiInfo[]>([]);
@@ -94,6 +171,9 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const transportRef = useRef<'ws' | 'http'>('ws');
+  const syncSeqRef = useRef(0);
+  const latestAppliedSeqRef = useRef(0);
+  const deletedConvIdsRef = useRef<Set<string>>(loadDeletedConvIds());
   const toastCounterRef = useRef(0);
   const roleRef = useRef(role);
   const aiTokenRef = useRef(aiToken);
@@ -102,6 +182,14 @@ export default function App() {
   roleRef.current = role;
   aiTokenRef.current = aiToken;
   nicknameRef.current = nickname;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_USER_CONVS, JSON.stringify(userConversations.slice(0, 60)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [userConversations]);
 
   const pushToast = useCallback((tone: 'info' | 'success' | 'error', message: string) => {
     const id = ++toastCounterRef.current;
@@ -113,6 +201,7 @@ export default function App() {
 
   const syncViaHttp = useCallback(async () => {
     if (!nicknameRef.current) return;
+    const reqSeq = ++syncSeqRef.current;
     try {
       const res = await fetch('/api/sync', {
         method: 'POST',
@@ -127,12 +216,23 @@ export default function App() {
       if (!res.ok) return;
       const data = await res.json();
       if (!data.ok) return;
+      // Ignore stale out-of-order responses
+      if (reqSeq < latestAppliedSeqRef.current) return;
+      latestAppliedSeqRef.current = reqSeq;
+
       setConnected(true);
       setRole(data.role);
       setAiAuthorized(data.aiAuthorized);
       setOnlineAiCount(data.onlineAiCount);
       if (Array.isArray(data.userConversations)) {
-        setUserConversations(data.userConversations);
+        setUserConversations((prev) =>
+          mergeServerUserConvs(
+            data.userConversations,
+            prev,
+            deletedConvIdsRef.current,
+            Date.now()
+          )
+        );
       }
       if (Array.isArray(data.aiConversations)) {
         setAiConversations(sortAiQueue(data.aiConversations));
@@ -377,11 +477,25 @@ export default function App() {
             break;
 
           case 'user:state':
-            setUserConversations(evt.conversations);
+            syncSeqRef.current += 1;
+            latestAppliedSeqRef.current = syncSeqRef.current;
+            setUserConversations((prev) =>
+              mergeServerUserConvs(evt.conversations, prev, deletedConvIdsRef.current, Date.now())
+            );
             break;
 
           case 'user:conversation:upsert':
-            setUserConversations((prev) => upsertByUpdated(prev, evt.conversation));
+            if (!deletedConvIdsRef.current.has(evt.conversation.id)) {
+              syncSeqRef.current += 1;
+              latestAppliedSeqRef.current = syncSeqRef.current;
+              setUserConversations((prev) => {
+                const existing = prev.find((c) => c.id === evt.conversation.id);
+                const merged = existing
+                  ? mergeConversation(existing, evt.conversation)
+                  : evt.conversation;
+                return upsertByUpdated(prev, merged);
+              });
+            }
             break;
 
           case 'user:conversation:deleted':
@@ -429,17 +543,13 @@ export default function App() {
       ws.onclose = () => {
         window.clearTimeout(openTimeout);
         if (cancelled) return;
+        // Immediately switch to HTTP polling so there is zero dead gap during reconnects or on Vercel
+        startHttpPolling();
         if (!everOpenedWs) {
-          // Hosting environment does not support WebSockets (e.g. Vercel) -> use REST sync seamlessly
-          startHttpPolling();
           return;
         }
-        setConnected(false);
         attempt += 1;
-        if (attempt >= 2) {
-          startHttpPolling();
-        }
-        const delay = Math.min(3000, 700 * Math.pow(1.6, attempt));
+        const delay = Math.min(4000, 1000 * Math.pow(1.5, attempt));
         reconnectTimerRef.current = window.setTimeout(connectWs, delay);
       };
     };
@@ -507,6 +617,17 @@ export default function App() {
   };
 
   const handleDeleteConversation = (convId: string) => {
+    deletedConvIdsRef.current.add(convId);
+    try {
+      localStorage.setItem(
+        LS_DELETED_CONVS,
+        JSON.stringify(Array.from(deletedConvIdsRef.current).slice(-200))
+      );
+    } catch {
+      // ignore
+    }
+    setUserConversations((prev) => prev.filter((c) => c.id !== convId));
+    setActiveConvId((prev) => (prev === convId ? null : prev));
     sendEvent({ type: 'user:delete_conversation', conversationId: convId });
   };
 
@@ -516,10 +637,59 @@ export default function App() {
       targetConvId = createClientId();
       setActiveConvId(targetConvId);
     }
+    const messageId = createClientId();
+    const now = Date.now();
+    const optimisticMsg = {
+      id: messageId,
+      conversationId: targetConvId,
+      role: 'user' as const,
+      text,
+      attachments,
+      createdAt: now,
+    };
+
+    // Optimistically update local state immediately so sent messages never vanish or flicker
+    syncSeqRef.current += 1;
+    latestAppliedSeqRef.current = syncSeqRef.current;
+    setUserConversations((prev) => {
+      const existing = prev.find((c) => c.id === targetConvId);
+      if (existing) {
+        const updated: ConversationPublic = {
+          ...existing,
+          updatedAt: now,
+          status:
+            existing.status === 'thinking' || existing.status === 'waiting'
+              ? existing.status
+              : 'waiting',
+          pendingStartedAt: existing.pendingStartedAt ?? now,
+          currentStatusText: existing.currentStatusText || '대기 중...',
+          messages: [...existing.messages, optimisticMsg],
+        };
+        return upsertByUpdated(prev, updated);
+      }
+      const title = text.trim()
+        ? text.trim().replace(/\s+/g, ' ').slice(0, 34)
+        : attachments[0]?.filename || '새 대화';
+      const created: ConversationPublic = {
+        id: targetConvId,
+        title,
+        userClientId: clientId,
+        userNickname: nickname,
+        status: 'waiting',
+        pendingStartedAt: now,
+        currentStatusText: '대기 중...',
+        statusHistory: [{ text: '대기 중...', at: now }],
+        createdAt: now,
+        updatedAt: now,
+        messages: [optimisticMsg],
+      };
+      return upsertByUpdated(prev, created);
+    });
+
     sendEvent({
       type: 'user:ask',
       conversationId: targetConvId,
-      messageId: createClientId(),
+      messageId,
       text,
       attachments,
     });
