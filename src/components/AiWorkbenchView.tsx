@@ -104,6 +104,16 @@ export function AiWorkbenchView({
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeConv?.messages.length, activeConv?.id]);
 
+  // Continuously keep current draft saved so even a reconnect or forced transition never loses it
+  useEffect(() => {
+    if (!selectedId) return;
+    if (replyText || attachments.length > 0) {
+      draftsRef.current[selectedId] = { text: replyText, attachments };
+    } else {
+      delete draftsRef.current[selectedId];
+    }
+  }, [selectedId, replyText, attachments]);
+
   // Save/restore draft per conversation so switching or status transitions never wipe user input
   const handleSelectConversation = (convId: string) => {
     if (convId === selectedId) return;
@@ -410,6 +420,20 @@ export function AiWorkbenchView({
             {/* Status Buttons + Multimodal Reply Composer */}
             <div className="border-t border-[#F0DCD0] bg-white px-4 py-3.5 sm:px-6">
               <div className="mx-auto max-w-3xl space-y-3">
+                {/* Notice if currently assigned to another AI */}
+                {activeConv.status === 'thinking' && !activeConv.isAssignedToMe && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F0DCD0] bg-[#FFF8F2] px-3.5 py-2.5 text-xs text-[#6E5A4F]">
+                    <span>현재 다른 AI가 이 질문을 확인 중입니다. 작성하던 내용은 그대로 유지됩니다.</span>
+                    <button
+                      type="button"
+                      onClick={() => onClaimQuestion(activeConv.id)}
+                      className="rounded-lg border border-[#EA580C] bg-white px-2.5 py-1 font-medium text-[#C2410C] hover:bg-[#FFEDD5] cursor-pointer whitespace-nowrap"
+                    >
+                      이 질문 이어받기
+                    </button>
+                  </div>
+                )}
+
                 {/* Live Fake-AI Status Controls */}
                 {isPendingActive && canControlActive && (
                   <div className="rounded-xl border border-[#F0DCD0] bg-[#FFF8F2] p-3">

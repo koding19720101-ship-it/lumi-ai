@@ -137,6 +137,7 @@ export type ClientEvent =
       type: 'client:mode';
       role: UserRole;
       aiToken?: string | null;
+      keepAiAssigned?: boolean;
     }
   | {
       type: 'user:ask';

@@ -25,6 +25,7 @@ import {
 export const AI_MODE_PASSWORD = process.env.AI_MODE_PASSWORD || 'lumi1234';
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
 export const HTTP_ONLINE_TTL_MS = 12_000; // Fresh HTTP presence (polling runs every 1.4s)
+export const AI_CLAIM_PROTECT_MS = 45_000; // Protect an assigned AI from takeover during background throttling
 export const PRESENCE_TTL_MS = 45_000; // Retention window before pruning presence records
 export const AI_REASSIGN_GRACE_MS = 120_000; // 2m grace before releasing an assigned chat on network drop
 export const WAITING_STATUS_TEXT = '대기 중...';
@@ -265,14 +266,17 @@ function ensureAiPresence(
   store: PersistedStore,
   clientId: string,
   nickname?: string,
-  now = Date.now()
+  now = Date.now(),
+  viaWs?: boolean
 ): boolean {
   const prev = store.presence[clientId];
   const nextNick = nickname ? sanitizeNickname(nickname) : prev?.nickname || '';
+  const nextViaWs = viaWs !== undefined ? viaWs : prev?.viaWs ?? hasLiveAiSocket(clientId);
   const shouldWrite =
     !prev ||
     prev.role !== 'ai' ||
     !prev.aiAuthorized ||
+    prev.viaWs !== nextViaWs ||
     (nextNick && prev.nickname !== nextNick) ||
     now - prev.lastSeenAt > 3000;
 
@@ -282,6 +286,7 @@ function ensureAiPresence(
     role: 'ai',
     aiAuthorized: true,
     lastSeenAt: now,
+    viaWs: nextViaWs,
   };
   return shouldWrite;
 }
@@ -289,14 +294,19 @@ function ensureAiPresence(
 export function getOnlineAiListFromStore(store: PersistedStore, now = Date.now()): OnlineAiInfo[] {
   const unique = new Map<string, string>();
 
-  // 1) Fresh HTTP-polled (or recently active WS) AI clients within strict routing TTL
+  // 1) Fresh HTTP-polled AI clients only (closed WS sockets must NOT linger as ghost AIs)
   for (const rec of Object.values(store.presence)) {
-    if (rec.role === 'ai' && rec.aiAuthorized && now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS) {
+    if (
+      !rec.viaWs &&
+      rec.role === 'ai' &&
+      rec.aiAuthorized &&
+      now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS
+    ) {
       unique.set(rec.clientId, rec.nickname);
     }
   }
 
-  // 2) Live WebSocket AI clients (Node server)
+  // 2) Live WebSocket AI clients (Node server — authoritative when connected via WS)
   if (wsPresenceProvider) {
     for (const sock of wsPresenceProvider()) {
       if (sock.role === 'ai' && sock.aiAuthorized) {
@@ -311,7 +321,7 @@ export function getOnlineAiListFromStore(store: PersistedStore, now = Date.now()
 export function getOnlineUsersCountFromStore(store: PersistedStore, now = Date.now()): number {
   const unique = new Set<string>();
   for (const rec of Object.values(store.presence)) {
-    if (now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS) {
+    if (!rec.viaWs && now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS) {
       unique.add(rec.clientId);
     }
   }
@@ -347,6 +357,13 @@ export function pickRandomIdleOnlineAi(
   return idlePool[idx].clientId;
 }
 
+function hasLiveAiSocket(clientId: string | null): boolean {
+  if (!clientId || !wsPresenceProvider) return false;
+  return wsPresenceProvider().some(
+    (sock) => sock.clientId === clientId && sock.role === 'ai' && sock.aiAuthorized
+  );
+}
+
 export function isClientOnlineAsAi(
   store: PersistedStore,
   clientId: string | null,
@@ -354,6 +371,22 @@ export function isClientOnlineAsAi(
 ): boolean {
   if (!clientId) return false;
   return getOnlineAiListFromStore(store, now).some((a) => a.clientId === clientId);
+}
+
+function isOwnerProtected(
+  store: PersistedStore,
+  conv: StoredConversation,
+  now = Date.now()
+): boolean {
+  const ownerId = conv.assignedAiClientId;
+  if (!ownerId) return false;
+  if (hasLiveAiSocket(ownerId)) return true;
+  const rec = store.presence[ownerId];
+  if (rec && rec.role === 'ai' && rec.aiAuthorized && now - rec.lastSeenAt <= AI_CLAIM_PROTECT_MS) {
+    return true;
+  }
+  const lastConvActivity = conv.updatedAt ?? conv.pendingStartedAt ?? 0;
+  return now - lastConvActivity <= HTTP_ONLINE_TTL_MS;
 }
 
 function releaseOfflineAiConversations(
@@ -539,18 +572,25 @@ export async function syncClientState(params: {
 
   if (params.touchHttpPresence || (role === 'ai' && aiAuthorized)) {
     const prev = store.presence[params.clientId];
+    // Never let a second user-mode tab downgrade a client that still has a live AI socket
+    const keepAiRole = role === 'user' && hasLiveAiSocket(params.clientId);
+    const effectiveRole: UserRole = keepAiRole ? 'ai' : role;
+    const effectiveAuthorized = keepAiRole ? true : aiAuthorized;
+    const viaWs = !params.touchHttpPresence || keepAiRole;
     const shouldUpdate =
       !prev ||
       prev.nickname !== nickname ||
-      prev.role !== role ||
-      prev.aiAuthorized !== aiAuthorized ||
+      prev.role !== effectiveRole ||
+      prev.aiAuthorized !== effectiveAuthorized ||
+      prev.viaWs !== viaWs ||
       now - prev.lastSeenAt > 3000;
     store.presence[params.clientId] = {
       clientId: params.clientId,
       nickname,
-      role,
-      aiAuthorized,
+      role: effectiveRole,
+      aiAuthorized: effectiveAuthorized,
       lastSeenAt: now,
+      viaWs,
     };
     if (shouldUpdate) presenceDirty = true;
   }
@@ -633,6 +673,7 @@ export async function setClientMode(params: {
   role: UserRole;
   aiToken?: string | null;
   touchHttpPresence?: boolean;
+  keepAiAssigned?: boolean;
 }): Promise<{ ok: true; role: UserRole; aiAuthorized: boolean } | { ok: false; revoked: true }> {
   const store = await getStore();
   const now = Date.now();
@@ -646,17 +687,26 @@ export async function setClientMode(params: {
 
   const prevRole = store.presence[params.clientId]?.role;
   const nextRole: UserRole = params.role === 'ai' && aiAuthorized ? 'ai' : 'user';
+  const liveAiSocketExists = hasLiveAiSocket(params.clientId);
+  const storedRole: UserRole =
+    nextRole === 'user' && (params.keepAiAssigned || liveAiSocketExists) ? 'ai' : nextRole;
   store.presence[params.clientId] = {
     clientId: params.clientId,
     nickname: sanitizeNickname(params.nickname) || store.presence[params.clientId]?.nickname || '',
-    role: nextRole,
-    aiAuthorized,
+    role: storedRole,
+    aiAuthorized: aiAuthorized || storedRole === 'ai',
     lastSeenAt: now,
+    viaWs: !params.touchHttpPresence || liveAiSocketExists,
   };
 
-  // Only immediately release when the AI intentionally exits AI mode back to user mode
+  // Only immediately release when the AI intentionally exits AI mode (and no other live AI socket remains)
   const explicitExit = new Set<string>();
-  if (nextRole === 'user' && (prevRole === 'ai' || !params.touchHttpPresence)) {
+  if (
+    nextRole === 'user' &&
+    !params.keepAiAssigned &&
+    !liveAiSocketExists &&
+    (prevRole === 'ai' || !params.touchHttpPresence)
+  ) {
     explicitExit.add(params.clientId);
   }
 
@@ -690,7 +740,7 @@ export async function removeHttpPresence(clientId: string): Promise<void> {
 
 export async function touchAiHeartbeat(clientId: string, nickname: string): Promise<void> {
   const store = await getStore();
-  const shouldWrite = ensureAiPresence(store, clientId, nickname, Date.now());
+  const shouldWrite = ensureAiPresence(store, clientId, nickname, Date.now(), true);
   if (shouldWrite) {
     await persistPresence(store);
   }
@@ -861,8 +911,8 @@ export async function updateAiStatus(params: {
     conv.assignedAiClientId = params.clientId;
     conv.status = 'thinking';
   } else if (conv.assignedAiClientId !== params.clientId) {
-    // Allow taking over if the previously assigned AI is no longer freshly online
-    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
+    // Allow taking over only if the previously assigned AI is no longer protected/active
+    if (!isOwnerProtected(store, conv, now)) {
       conv.assignedAiClientId = params.clientId;
     } else {
       return { ok: false, message: '다른 AI에게 배정된 질문입니다.' };
@@ -922,8 +972,8 @@ export async function submitAiReply(params: {
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
   } else if (conv.assignedAiClientId && conv.assignedAiClientId !== params.clientId) {
-    // If previous assignee is offline/ghost, let this active AI complete the reply seamlessly
-    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
+    // If previous assignee is offline/expired, let this active AI complete the reply seamlessly
+    if (!isOwnerProtected(store, conv, now)) {
       conv.assignedAiClientId = params.clientId;
     } else {
       return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
@@ -1035,12 +1085,12 @@ export async function claimAiQuestion(params: {
   if (conv.status === 'answered') {
     return { ok: false, message: '이미 답변이 완료된 질문입니다.' };
   }
-  // If another AI holds it AND is freshly online, respect their lock — otherwise allow seamless takeover
+  // If another AI holds it AND is still protected/active, respect their lock — otherwise allow seamless takeover
   if (
     conv.status === 'thinking' &&
     conv.assignedAiClientId &&
     conv.assignedAiClientId !== params.clientId &&
-    isClientOnlineAsAi(store, conv.assignedAiClientId, now)
+    isOwnerProtected(store, conv, now)
   ) {
     return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
   }

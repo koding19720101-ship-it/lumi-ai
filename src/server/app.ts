@@ -93,6 +93,7 @@ export function createApiApp() {
     const nickname = typeof req.body?.nickname === 'string' ? req.body.nickname : '';
     const role: UserRole = req.body?.role === 'ai' ? 'ai' : 'user';
     const aiToken = typeof req.body?.aiToken === 'string' ? req.body.aiToken : null;
+    const keepAiAssigned = req.body?.keepAiAssigned === true;
 
     if (!clientId) {
       res.status(400).json({ ok: false, message: '식별자가 필요합니다.' });
@@ -104,6 +105,7 @@ export function createApiApp() {
       role,
       aiToken,
       touchHttpPresence: true,
+      keepAiAssigned,
     });
     if (!result.ok) {
       res.status(403).json({ ok: false, revoked: true, message: '권한 인증이 필요합니다.' });

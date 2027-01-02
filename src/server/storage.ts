@@ -35,6 +35,7 @@ export interface PresenceRecord {
   role: UserRole;
   aiAuthorized: boolean;
   lastSeenAt: number;
+  viaWs?: boolean;
 }
 
 export interface PersistedStore {

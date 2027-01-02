@@ -79,16 +79,10 @@ onStoreChange((changedConversations, deletedId) => {
         send(info.ws, { type: 'user:conversation:upsert', conversation: publicView });
       }
       if (info.role === 'ai' && info.aiAuthorized && info.clientId !== conv.userClientId) {
-        const shouldSee =
-          conv.status === 'waiting' ||
-          conv.status === 'thinking' ||
-          conv.assignedAiClientId === info.clientId;
-        if (shouldSee) {
-          send(info.ws, {
-            type: 'ai:conversation:upsert',
-            conversation: toAiConversation(conv, info.clientId),
-          });
-        }
+        send(info.ws, {
+          type: 'ai:conversation:upsert',
+          conversation: toAiConversation(conv, info.clientId),
+        });
       }
     }
   }
@@ -189,14 +183,21 @@ wss.on('connection', (ws: WebSocket) => {
 
       case 'client:mode': {
         const effectiveToken = event.aiToken ?? socketTokens.get(info) ?? null;
+        // Update socket role before calling setClientMode so hasLiveAiSocket accurately sees remaining AI tabs
+        const prevSocketRole = info.role;
+        if (event.role === 'user' && !event.keepAiAssigned) {
+          info.role = 'user';
+        }
         const result = await setClientMode({
           clientId: info.clientId,
           nickname: info.nickname,
           role: event.role,
           aiToken: effectiveToken,
           touchHttpPresence: false,
+          keepAiAssigned: event.keepAiAssigned,
         });
         if (!result.ok) {
+          info.role = prevSocketRole;
           send(ws, { type: 'ai:revoked' });
           send(ws, { type: 'toast', tone: 'error', message: '코드 인증이 필요합니다.' });
           return;

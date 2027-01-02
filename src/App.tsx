@@ -33,6 +33,7 @@ const LS_AI_TOKEN = 'lumi_ai_token_v1';
 const LS_ROLE = 'lumi_role_v1';
 const LS_ACTIVE_CONV = 'lumi_active_conv_v1';
 const LS_USER_CONVS = 'lumi_user_convs_v1';
+const LS_AI_CONVS = 'lumi_ai_convs_v1';
 const LS_DELETED_CONVS = 'lumi_deleted_convs_v1';
 
 interface ToastMessage {
@@ -50,6 +51,21 @@ function loadCachedUserConvs(clientId: string): ConversationPublic[] {
     return parsed.filter(
       (c): c is ConversationPublic =>
         Boolean(c && typeof c === 'object' && (c as ConversationPublic).userClientId === clientId)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function loadCachedAiConvs(clientId: string): ConversationForAi[] {
+  try {
+    const raw = localStorage.getItem(LS_AI_CONVS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is ConversationForAi =>
+        Boolean(c && typeof c === 'object' && (c as ConversationForAi).userClientId !== clientId)
     );
   } catch {
     return [];
@@ -132,6 +148,56 @@ function sortAiQueue(list: ConversationForAi[]): ConversationForAi[] {
   });
 }
 
+function mergeAiConversation(
+  existing: ConversationForAi,
+  incoming: ConversationForAi
+): ConversationForAi {
+  const msgMap = new Map<string, ConversationForAi['messages'][number]>();
+  for (const m of existing.messages) msgMap.set(m.id, m);
+  for (const m of incoming.messages) msgMap.set(m.id, m);
+  const mergedMessages = Array.from(msgMap.values()).sort((a, b) => a.createdAt - b.createdAt);
+
+  const incomingIsNewer = incoming.updatedAt >= existing.updatedAt;
+  const base = incomingIsNewer ? incoming : existing;
+  return {
+    ...base,
+    messages: mergedMessages,
+  };
+}
+
+function mergeServerAiConvs(
+  serverList: ConversationForAi[],
+  localList: ConversationForAi[],
+  deletedIds: Set<string>,
+  clientId: string,
+  now: number
+): ConversationForAi[] {
+  const byId = new Map<string, ConversationForAi>();
+
+  for (const c of serverList) {
+    if (c.userClientId !== clientId && !deletedIds.has(c.id)) {
+      byId.set(c.id, c);
+    }
+  }
+
+  for (const local of localList) {
+    if (local.userClientId === clientId || deletedIds.has(local.id)) continue;
+    const serverItem = byId.get(local.id);
+    if (serverItem) {
+      byId.set(local.id, mergeAiConversation(local, serverItem));
+    } else if (
+      // Keep an active question assigned to me if the server momentarily returned an empty/stale snapshot
+      local.isAssignedToMe &&
+      local.status === 'thinking' &&
+      (serverList.length === 0 || now - local.updatedAt < 180_000)
+    ) {
+      byId.set(local.id, local);
+    }
+  }
+
+  return sortAiQueue(Array.from(byId.values()));
+}
+
 export default function App() {
   const [clientId] = useState<string>(() => {
     const existing = localStorage.getItem(LS_CLIENT_ID);
@@ -153,7 +219,10 @@ export default function App() {
     const id = localStorage.getItem(LS_CLIENT_ID);
     return id ? loadCachedUserConvs(id) : [];
   });
-  const [aiConversations, setAiConversations] = useState<ConversationForAi[]>([]);
+  const [aiConversations, setAiConversations] = useState<ConversationForAi[]>(() => {
+    const id = localStorage.getItem(LS_CLIENT_ID);
+    return id ? loadCachedAiConvs(id) : [];
+  });
   const [onlineAiCount, setOnlineAiCount] = useState<number>(0);
   const [onlineAiList, setOnlineAiList] = useState<OnlineAiInfo[]>([]);
   const [connected, setConnected] = useState<boolean>(false);
@@ -190,6 +259,14 @@ export default function App() {
       // ignore quota errors
     }
   }, [userConversations]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_AI_CONVS, JSON.stringify(aiConversations.slice(0, 40)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [aiConversations]);
 
   const pushToast = useCallback((tone: 'info' | 'success' | 'error', message: string) => {
     const id = ++toastCounterRef.current;
@@ -235,7 +312,15 @@ export default function App() {
         );
       }
       if (Array.isArray(data.aiConversations)) {
-        setAiConversations(sortAiQueue(data.aiConversations));
+        setAiConversations((prev) =>
+          mergeServerAiConvs(
+            data.aiConversations,
+            prev,
+            deletedConvIdsRef.current,
+            clientId,
+            Date.now()
+          )
+        );
       }
       if (Array.isArray(data.onlineAiList)) {
         setOnlineAiList(data.onlineAiList);
@@ -273,6 +358,7 @@ export default function App() {
                   nickname: nicknameRef.current,
                   role: event.role,
                   aiToken: event.aiToken ?? aiTokenRef.current,
+                  keepAiAssigned: event.keepAiAssigned,
                 }),
               });
               if (res.status === 403) {
@@ -506,24 +592,37 @@ export default function App() {
           case 'ai:state':
             syncSeqRef.current += 1;
             latestAppliedSeqRef.current = syncSeqRef.current;
-            setAiConversations(sortAiQueue(evt.conversations));
+            setAiConversations((prev) =>
+              mergeServerAiConvs(
+                evt.conversations,
+                prev,
+                deletedConvIdsRef.current,
+                clientId,
+                Date.now()
+              )
+            );
             setOnlineAiList(evt.onlineAiList);
             break;
 
           case 'ai:conversation:upsert':
-            syncSeqRef.current += 1;
-            latestAppliedSeqRef.current = syncSeqRef.current;
-            setAiConversations((prev) => {
-              const idx = prev.findIndex((c) => c.id === evt.conversation.id);
-              const next =
-                idx >= 0
-                  ? prev.map((c) => (c.id === evt.conversation.id ? evt.conversation : c))
-                  : [evt.conversation, ...prev];
-              return sortAiQueue(next);
-            });
+            if (!deletedConvIdsRef.current.has(evt.conversation.id)) {
+              syncSeqRef.current += 1;
+              latestAppliedSeqRef.current = syncSeqRef.current;
+              setAiConversations((prev) => {
+                const existing = prev.find((c) => c.id === evt.conversation.id);
+                const merged = existing
+                  ? mergeAiConversation(existing, evt.conversation)
+                  : evt.conversation;
+                const next = existing
+                  ? prev.map((c) => (c.id === evt.conversation.id ? merged : c))
+                  : [merged, ...prev];
+                return sortAiQueue(next);
+              });
+            }
             break;
 
           case 'ai:conversation:removed':
+            deletedConvIdsRef.current.add(evt.conversationId);
             setAiConversations((prev) => prev.filter((c) => c.id !== evt.conversationId));
             break;
 
@@ -610,7 +709,12 @@ export default function App() {
     latestAppliedSeqRef.current = syncSeqRef.current;
     setRole('user');
     roleRef.current = 'user';
-    sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
+    sendEvent({
+      type: 'client:mode',
+      role: 'user',
+      aiToken: aiTokenRef.current,
+      keepAiAssigned: true,
+    });
     setActiveConvId(null);
     setMobileMenuOpen(false);
   };
@@ -620,7 +724,12 @@ export default function App() {
     latestAppliedSeqRef.current = syncSeqRef.current;
     setRole('user');
     roleRef.current = 'user';
-    sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
+    sendEvent({
+      type: 'client:mode',
+      role: 'user',
+      aiToken: aiTokenRef.current,
+      keepAiAssigned: true,
+    });
     setActiveConvId(convId);
     setMobileMenuOpen(false);
   };
