@@ -11,8 +11,11 @@ import type {
   UserRole,
 } from '../types.js';
 import {
+  isRedisConfigured,
+  loadPresence,
   loadStore,
   saveFileBinary,
+  savePresence,
   saveStore,
   type PersistedStore,
   type StoredConversation,
@@ -21,8 +24,9 @@ import {
 
 export const AI_MODE_PASSWORD = process.env.AI_MODE_PASSWORD || 'lumi1234';
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
-export const PRESENCE_TTL_MS = 45_000; // 45s TTL so throttled tabs/drawing never drop AI presence
-export const AI_REASSIGN_GRACE_MS = 60_000; // Wait 60s before stealing an active chat on network blip
+export const HTTP_ONLINE_TTL_MS = 12_000; // Fresh HTTP presence (polling runs every 1.4s)
+export const PRESENCE_TTL_MS = 45_000; // Retention window before pruning presence records
+export const AI_REASSIGN_GRACE_MS = 120_000; // 2m grace before releasing an assigned chat on network drop
 export const WAITING_STATUS_TEXT = '대기 중...';
 
 function deriveSigningKey(secret: string): Buffer {
@@ -220,12 +224,16 @@ function emitChange(changed: StoredConversation[], deletedId?: string): void {
 let cachedStore: PersistedStore | null = null;
 
 async function getStore(forceReload = false): Promise<PersistedStore> {
-  const useRedis = Boolean(
-    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL
-  );
+  const useRedis = isRedisConfigured();
   if (!cachedStore || forceReload || useRedis) {
     try {
       cachedStore = await loadStore();
+      if (useRedis) {
+        const redisPresence = await loadPresence();
+        if (Object.keys(redisPresence).length > 0) {
+          cachedStore.presence = redisPresence;
+        }
+      }
     } catch (err) {
       console.error('[LumiAI] Failed to load store, keeping last known snapshot:', err);
       if (!cachedStore) {
@@ -234,6 +242,12 @@ async function getStore(forceReload = false): Promise<PersistedStore> {
     }
   }
   return cachedStore;
+}
+
+async function persistPresence(store: PersistedStore): Promise<void> {
+  if (isRedisConfigured()) {
+    await savePresence(store.presence);
+  }
 }
 
 function pruneStalePresence(store: PersistedStore, now: number): boolean {
@@ -247,17 +261,42 @@ function pruneStalePresence(store: PersistedStore, now: number): boolean {
   return pruned;
 }
 
+function ensureAiPresence(
+  store: PersistedStore,
+  clientId: string,
+  nickname?: string,
+  now = Date.now()
+): boolean {
+  const prev = store.presence[clientId];
+  const nextNick = nickname ? sanitizeNickname(nickname) : prev?.nickname || '';
+  const shouldWrite =
+    !prev ||
+    prev.role !== 'ai' ||
+    !prev.aiAuthorized ||
+    (nextNick && prev.nickname !== nextNick) ||
+    now - prev.lastSeenAt > 3000;
+
+  store.presence[clientId] = {
+    clientId,
+    nickname: nextNick,
+    role: 'ai',
+    aiAuthorized: true,
+    lastSeenAt: now,
+  };
+  return shouldWrite;
+}
+
 export function getOnlineAiListFromStore(store: PersistedStore, now = Date.now()): OnlineAiInfo[] {
   const unique = new Map<string, string>();
 
-  // 1) Active HTTP-polled AI clients within TTL
+  // 1) Fresh HTTP-polled (or recently active WS) AI clients within strict routing TTL
   for (const rec of Object.values(store.presence)) {
-    if (rec.role === 'ai' && rec.aiAuthorized && now - rec.lastSeenAt <= PRESENCE_TTL_MS) {
+    if (rec.role === 'ai' && rec.aiAuthorized && now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS) {
       unique.set(rec.clientId, rec.nickname);
     }
   }
 
-  // 2) Active WebSocket AI clients (local/Node server)
+  // 2) Live WebSocket AI clients (Node server)
   if (wsPresenceProvider) {
     for (const sock of wsPresenceProvider()) {
       if (sock.role === 'ai' && sock.aiAuthorized) {
@@ -272,7 +311,7 @@ export function getOnlineAiListFromStore(store: PersistedStore, now = Date.now()
 export function getOnlineUsersCountFromStore(store: PersistedStore, now = Date.now()): number {
   const unique = new Set<string>();
   for (const rec of Object.values(store.presence)) {
-    if (now - rec.lastSeenAt <= PRESENCE_TTL_MS) {
+    if (now - rec.lastSeenAt <= HTTP_ONLINE_TTL_MS) {
       unique.add(rec.clientId);
     }
   }
@@ -333,12 +372,19 @@ function releaseOfflineAiConversations(
     const isOnlineNow = onlineSet.has(ownerId);
     if (isOnlineNow && !explicitlyLeft) continue;
 
-    // On unexpected disconnect/blip, wait a full grace period before taking the question away
+    // On unexpected disconnect/blip, wait a full grace period AND never steal from a solo AI
     if (!explicitlyLeft) {
       const lastSeen = store.presence[ownerId]?.lastSeenAt ?? 0;
       const lastConvActivity = conv.updatedAt ?? conv.pendingStartedAt ?? 0;
       const referenceTime = Math.max(lastSeen, lastConvActivity);
       if (now - referenceTime < AI_REASSIGN_GRACE_MS) {
+        continue;
+      }
+      const hasOtherOnlineAi = Array.from(onlineSet).some(
+        (id) => id !== ownerId && id !== conv.userClientId
+      );
+      if (!hasOtherOnlineAi) {
+        // Keep the question attached to the solo AI so brief network blips never kick them off
         continue;
       }
     }
@@ -488,9 +534,10 @@ export async function syncClientState(params: {
   const aiAuthorized = isTokenValidForClient(store, params.clientId, params.aiToken);
   const role: UserRole = params.preferredRole === 'ai' && aiAuthorized ? 'ai' : 'user';
 
-  let dirty = pruneStalePresence(store, now);
+  let presenceDirty = pruneStalePresence(store, now);
+  let storeDirty = false;
 
-  if (params.touchHttpPresence) {
+  if (params.touchHttpPresence || (role === 'ai' && aiAuthorized)) {
     const prev = store.presence[params.clientId];
     const shouldUpdate =
       !prev ||
@@ -505,22 +552,30 @@ export async function syncClientState(params: {
       aiAuthorized,
       lastSeenAt: now,
     };
-    if (shouldUpdate) dirty = true;
+    if (shouldUpdate) presenceDirty = true;
   }
 
   for (const conv of store.conversations) {
     if (conv.userClientId === params.clientId && nickname && conv.userNickname !== nickname) {
       conv.userNickname = nickname;
-      dirty = true;
+      storeDirty = true;
     }
   }
 
   const released = releaseOfflineAiConversations(store, now);
   const assigned = assignWaitingConversationsInStore(store, now);
   const changed = [...released, ...assigned];
-  if (changed.length > 0) dirty = true;
+  if (changed.length > 0) storeDirty = true;
 
-  if (dirty) {
+  if (presenceDirty) {
+    if (isRedisConfigured()) {
+      await persistPresence(store);
+    } else {
+      storeDirty = true;
+    }
+  }
+
+  if (storeDirty) {
     await saveStore(store);
     if (changed.length > 0) emitChange(changed);
   }
@@ -607,8 +662,11 @@ export async function setClientMode(params: {
 
   const released = releaseOfflineAiConversations(store, now, explicitExit);
   const assigned = assignWaitingConversationsInStore(store, now);
-  await saveStore(store);
+  await persistPresence(store);
   const changed = [...released, ...assigned];
+  if (!isRedisConfigured() || changed.length > 0) {
+    await saveStore(store);
+  }
   if (changed.length > 0) emitChange(changed);
 
   return { ok: true, role: nextRole, aiAuthorized };
@@ -622,17 +680,19 @@ export async function removeHttpPresence(clientId: string): Promise<void> {
   }
   const released = releaseOfflineAiConversations(store, now, new Set([clientId]));
   const assigned = assignWaitingConversationsInStore(store, now);
-  await saveStore(store);
+  await persistPresence(store);
   const changed = [...released, ...assigned];
+  if (!isRedisConfigured() || changed.length > 0) {
+    await saveStore(store);
+  }
   if (changed.length > 0) emitChange(changed);
 }
 
 export async function touchAiHeartbeat(clientId: string, nickname: string): Promise<void> {
   const store = await getStore();
-  const existing = store.presence[clientId];
-  if (existing && existing.role === 'ai') {
-    existing.lastSeenAt = Date.now();
-    if (nickname) existing.nickname = sanitizeNickname(nickname);
+  const shouldWrite = ensureAiPresence(store, clientId, nickname, Date.now());
+  if (shouldWrite) {
+    await persistPresence(store);
   }
 }
 
@@ -687,7 +747,7 @@ export async function askQuestion(params: {
       userClientId: params.clientId,
       userNickname: nickname,
       assignedAiClientId: null,
-      status: 'waiting',
+      status: 'idle',
       pendingStartedAt: null,
       currentStatusText: WAITING_STATUS_TEXT,
       statusHistory: [],
@@ -794,29 +854,31 @@ export async function updateAiStatus(params: {
     return { ok: false, message: '자신의 질문에는 상태를 변경할 수 없습니다.' };
   }
 
+  const now = Date.now();
+  ensureAiPresence(store, params.clientId, undefined, now);
+
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
     conv.status = 'thinking';
   } else if (conv.assignedAiClientId !== params.clientId) {
-    // Allow taking over if the previously assigned AI is no longer actually online
-    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, Date.now())) {
+    // Allow taking over if the previously assigned AI is no longer freshly online
+    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
       conv.assignedAiClientId = params.clientId;
     } else {
       return { ok: false, message: '다른 AI에게 배정된 질문입니다.' };
     }
   }
 
-  if (store.presence[params.clientId]) {
-    store.presence[params.clientId].lastSeenAt = Date.now();
-  }
-
   const lastStep = conv.statusHistory[conv.statusHistory.length - 1];
   if (lastStep?.text !== statusText) {
     conv.currentStatusText = statusText;
-    conv.statusHistory = [...conv.statusHistory.slice(-39), { text: statusText, at: Date.now() }];
-    conv.updatedAt = Date.now();
+    conv.statusHistory = [...conv.statusHistory.slice(-39), { text: statusText, at: now }];
+    conv.updatedAt = now;
+    await persistPresence(store);
     await saveStore(store);
     emitChange([conv]);
+  } else {
+    await persistPresence(store);
   }
   return { ok: true };
 }
@@ -854,11 +916,14 @@ export async function submitAiReply(params: {
     return { ok: true };
   }
 
+  const now = Date.now();
+  ensureAiPresence(store, params.clientId, undefined, now);
+
   if (conv.status === 'waiting') {
     conv.assignedAiClientId = params.clientId;
   } else if (conv.assignedAiClientId && conv.assignedAiClientId !== params.clientId) {
     // If previous assignee is offline/ghost, let this active AI complete the reply seamlessly
-    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, Date.now())) {
+    if (!isClientOnlineAsAi(store, conv.assignedAiClientId, now)) {
       conv.assignedAiClientId = params.clientId;
     } else {
       return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
@@ -866,12 +931,6 @@ export async function submitAiReply(params: {
   } else {
     conv.assignedAiClientId = params.clientId;
   }
-
-  if (store.presence[params.clientId]) {
-    store.presence[params.clientId].lastSeenAt = Date.now();
-  }
-
-  const now = Date.now();
   const startedAt = conv.pendingStartedAt ?? now;
   const elapsedMs = Math.max(100, now - startedAt);
   const finalStatusHistory =
@@ -900,6 +959,7 @@ export async function submitAiReply(params: {
 
   // This AI is now idle -> auto-assign the oldest waiting question if any!
   const newlyAssigned = assignWaitingConversationsInStore(store, now);
+  await persistPresence(store);
   await saveStore(store);
   emitChange([conv, ...newlyAssigned]);
   return { ok: true };
@@ -916,8 +976,14 @@ export async function passAiQuestion(params: {
   }
 
   const conv = store.conversations.find((c) => c.id === params.conversationId);
-  if (!conv || conv.status !== 'thinking' || conv.assignedAiClientId !== params.clientId) {
-    return { ok: false, message: '넘길 수 있는 질문이 아닙니다.' };
+  if (!conv) {
+    return { ok: false, message: '대화를 찾을 수 없습니다.' };
+  }
+  if (conv.status === 'waiting') {
+    return { ok: true, message: '현재 대기열에 있는 질문입니다.' };
+  }
+  if (conv.status !== 'thinking' || conv.assignedAiClientId !== params.clientId) {
+    return { ok: false, message: '현재 담당 중인 질문만 넘길 수 있습니다.' };
   }
 
   const now = Date.now();
@@ -954,19 +1020,39 @@ export async function claimAiQuestion(params: {
     return { ok: false, message: '권한이 없습니다.' };
   }
   const conv = store.conversations.find((c) => c.id === params.conversationId);
-  if (!conv || conv.status !== 'waiting') {
-    return { ok: false, message: '이미 배정된 질문입니다.' };
+  if (!conv) {
+    return { ok: false, message: '대화를 찾을 수 없습니다.' };
   }
   if (conv.userClientId === params.clientId) {
     return { ok: false, message: '자신의 질문은 직접 맡을 수 없습니다.' };
   }
   const now = Date.now();
+  if (conv.status === 'thinking' && conv.assignedAiClientId === params.clientId) {
+    ensureAiPresence(store, params.clientId, undefined, now);
+    await persistPresence(store);
+    return { ok: true };
+  }
+  if (conv.status === 'answered') {
+    return { ok: false, message: '이미 답변이 완료된 질문입니다.' };
+  }
+  // If another AI holds it AND is freshly online, respect their lock — otherwise allow seamless takeover
+  if (
+    conv.status === 'thinking' &&
+    conv.assignedAiClientId &&
+    conv.assignedAiClientId !== params.clientId &&
+    isClientOnlineAsAi(store, conv.assignedAiClientId, now)
+  ) {
+    return { ok: false, message: '다른 AI가 답변 중인 질문입니다.' };
+  }
+
+  ensureAiPresence(store, params.clientId, undefined, now);
   conv.assignedAiClientId = params.clientId;
   conv.status = 'thinking';
   const step: StatusStep = { text: '생각하는 중...', at: now };
   conv.currentStatusText = step.text;
   conv.statusHistory = [...conv.statusHistory.slice(-39), step];
   conv.updatedAt = now;
+  await persistPresence(store);
   await saveStore(store);
   emitChange([conv]);
   return { ok: true };

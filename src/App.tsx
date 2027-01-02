@@ -504,11 +504,15 @@ export default function App() {
             break;
 
           case 'ai:state':
+            syncSeqRef.current += 1;
+            latestAppliedSeqRef.current = syncSeqRef.current;
             setAiConversations(sortAiQueue(evt.conversations));
             setOnlineAiList(evt.onlineAiList);
             break;
 
           case 'ai:conversation:upsert':
+            syncSeqRef.current += 1;
+            latestAppliedSeqRef.current = syncSeqRef.current;
             setAiConversations((prev) => {
               const idx = prev.findIndex((c) => c.id === evt.conversation.id);
               const next =
@@ -602,6 +606,8 @@ export default function App() {
   };
 
   const handleNewChat = () => {
+    syncSeqRef.current += 1;
+    latestAppliedSeqRef.current = syncSeqRef.current;
     setRole('user');
     roleRef.current = 'user';
     sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
@@ -610,8 +616,11 @@ export default function App() {
   };
 
   const handleSelectConversation = (convId: string) => {
+    syncSeqRef.current += 1;
+    latestAppliedSeqRef.current = syncSeqRef.current;
     setRole('user');
     roleRef.current = 'user';
+    sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
     setActiveConvId(convId);
     setMobileMenuOpen(false);
   };
@@ -697,6 +706,8 @@ export default function App() {
 
   const handleSwitchRole = (nextRole: UserRole) => {
     if (nextRole === 'user') {
+      syncSeqRef.current += 1;
+      latestAppliedSeqRef.current = syncSeqRef.current;
       setRole('user');
       roleRef.current = 'user';
       sendEvent({ type: 'client:mode', role: 'user', aiToken: aiTokenRef.current });
@@ -704,6 +715,8 @@ export default function App() {
       return;
     }
     if (aiAuthorized && aiToken) {
+      syncSeqRef.current += 1;
+      latestAppliedSeqRef.current = syncSeqRef.current;
       setRole('ai');
       roleRef.current = 'ai';
       sendEvent({ type: 'client:mode', role: 'ai', aiToken });
@@ -714,6 +727,8 @@ export default function App() {
   };
 
   const handleActivateAi = (token: string) => {
+    syncSeqRef.current += 1;
+    latestAppliedSeqRef.current = syncSeqRef.current;
     localStorage.setItem(LS_AI_TOKEN, token);
     setAiToken(token);
     aiTokenRef.current = token;

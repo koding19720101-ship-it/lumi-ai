@@ -58,6 +58,7 @@ const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_
 const USE_REDIS = Boolean(REDIS_URL && REDIS_TOKEN);
 
 const REDIS_STORE_KEY = 'lumi:store:v1';
+const REDIS_PRESENCE_KEY = 'lumi:presence:v1';
 const REDIS_FILE_PREFIX = 'lumi:file:v1:';
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -178,6 +179,32 @@ export async function saveStore(store: PersistedStore): Promise<void> {
 
   const next = saveQueue.then(runWrite, runWrite);
   saveQueue = next.catch(() => undefined);
+  return next;
+}
+
+let presenceSaveQueue: Promise<void> = Promise.resolve();
+
+export async function loadPresence(): Promise<Record<string, PresenceRecord>> {
+  if (!USE_REDIS) return {};
+  try {
+    const raw = await redisCommand<string>(['GET', REDIS_PRESENCE_KEY]);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, PresenceRecord>) : {};
+  } catch (err) {
+    console.error('[LumiAI] Failed to load Redis presence:', err);
+    return {};
+  }
+}
+
+export async function savePresence(presence: Record<string, PresenceRecord>): Promise<void> {
+  if (!USE_REDIS) return;
+  const serialized = JSON.stringify(presence);
+  const runWrite = async (): Promise<void> => {
+    await redisCommand(['SET', REDIS_PRESENCE_KEY, serialized]);
+  };
+  const next = presenceSaveQueue.then(runWrite, runWrite);
+  presenceSaveQueue = next.catch(() => undefined);
   return next;
 }
 

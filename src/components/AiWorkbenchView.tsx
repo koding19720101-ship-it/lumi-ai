@@ -61,11 +61,13 @@ export function AiWorkbenchView({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const draftsRef = useRef<Record<string, { text: string; attachments: Attachment[] }>>({});
 
   // Split queue into pending (my assigned + waiting + other AI's active) and answered
-  const { myQueue, waitingQueue, answeredList } = useMemo(() => {
+  const { myQueue, waitingQueue, otherQueue, answeredList } = useMemo(() => {
     const mine: ConversationForAi[] = [];
     const waiting: ConversationForAi[] = [];
+    const other: ConversationForAi[] = [];
     const answered: ConversationForAi[] = [];
 
     for (const c of conversations) {
@@ -73,19 +75,21 @@ export function AiWorkbenchView({
         waiting.push(c);
       } else if (c.status === 'thinking' && c.isAssignedToMe) {
         mine.push(c);
+      } else if (c.status === 'thinking' && !c.isAssignedToMe) {
+        other.push(c);
       } else if (c.status === 'answered' && c.isAssignedToMe) {
         answered.push(c);
       }
     }
-    return { myQueue: mine, waitingQueue: waiting, answeredList: answered };
+    return { myQueue: mine, waitingQueue: waiting, otherQueue: other, answeredList: answered };
   }, [conversations]);
 
   const selectableIds = useMemo(
-    () => [...myQueue, ...waitingQueue, ...answeredList].map((c) => c.id),
-    [myQueue, waitingQueue, answeredList]
+    () => [...myQueue, ...waitingQueue, ...otherQueue, ...answeredList].map((c) => c.id),
+    [myQueue, waitingQueue, otherQueue, answeredList]
   );
 
-  // Auto-select first active question
+  // Auto-select first active question only if the current selection truly no longer exists
   useEffect(() => {
     if (selectedId && selectableIds.includes(selectedId)) return;
     setSelectedId(selectableIds[0] ?? null);
@@ -100,13 +104,16 @@ export function AiWorkbenchView({
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeConv?.messages.length, activeConv?.id]);
 
-  // Clear draft attachments only when user explicitly clicks a different conversation
+  // Save/restore draft per conversation so switching or status transitions never wipe user input
   const handleSelectConversation = (convId: string) => {
-    if (convId !== selectedId) {
-      setAttachments([]);
-      setReplyText('');
-      setSelectedId(convId);
+    if (convId === selectedId) return;
+    if (selectedId) {
+      draftsRef.current[selectedId] = { text: replyText, attachments };
     }
+    const nextDraft = draftsRef.current[convId];
+    setReplyText(nextDraft?.text ?? '');
+    setAttachments(nextDraft?.attachments ?? []);
+    setSelectedId(convId);
   };
 
   const canControlActive =
@@ -134,6 +141,7 @@ export function AiWorkbenchView({
     const text = replyText.trim();
     if (!text && attachments.length === 0) return;
     onSendReply(activeConv.id, text, attachments);
+    delete draftsRef.current[activeConv.id];
     setReplyText('');
     setAttachments([]);
   };
@@ -171,7 +179,10 @@ export function AiWorkbenchView({
     }
   };
 
-  const renderQueueItem = (conv: ConversationForAi, kind: 'mine' | 'waiting' | 'answered') => {
+  const renderQueueItem = (
+    conv: ConversationForAi,
+    kind: 'mine' | 'waiting' | 'other' | 'answered'
+  ) => {
     const active = conv.id === selectedId;
     const lastUserMsg = [...conv.messages].reverse().find((m) => m.role === 'user');
     return (
@@ -205,7 +216,11 @@ export function AiWorkbenchView({
         </p>
         {kind !== 'answered' && conv.currentStatusText && (
           <p className="mt-1 truncate text-[11px] text-[#9A3412]">
-            {kind === 'waiting' ? '대기 중' : conv.currentStatusText}
+            {kind === 'waiting'
+              ? '대기 중'
+              : kind === 'other'
+                ? `다른 AI · ${conv.currentStatusText}`
+                : conv.currentStatusText}
           </p>
         )}
       </button>
@@ -248,6 +263,17 @@ export function AiWorkbenchView({
             </div>
           )}
 
+          {otherQueue.length > 0 && (
+            <div>
+              <p className="px-2 pb-1.5 text-[11px] font-semibold text-[#856E61]">
+                다른 AI 답변 중 ({otherQueue.length})
+              </p>
+              <div className="space-y-1">
+                {otherQueue.map((c) => renderQueueItem(c, 'other'))}
+              </div>
+            </div>
+          )}
+
           {answeredList.length > 0 && (
             <div>
               <p className="px-2 pb-1.5 text-[11px] font-semibold text-[#968176]">
@@ -259,7 +285,10 @@ export function AiWorkbenchView({
             </div>
           )}
 
-          {myQueue.length === 0 && waitingQueue.length === 0 && answeredList.length === 0 && (
+          {myQueue.length === 0 &&
+            waitingQueue.length === 0 &&
+            otherQueue.length === 0 &&
+            answeredList.length === 0 && (
             <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
               <Inbox className="mb-2 h-6 w-6 text-[#D8BCAE]" />
               <p className="text-xs font-medium text-[#6E5A4F]">아직 들어온 질문이 없어요</p>
@@ -315,6 +344,16 @@ export function AiWorkbenchView({
                   >
                     <Hand className="h-3.5 w-3.5" />
                     <span>이 질문 맡기</span>
+                  </button>
+                )}
+                {activeConv.status === 'thinking' && !activeConv.isAssignedToMe && (
+                  <button
+                    type="button"
+                    onClick={() => onClaimQuestion(activeConv.id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#EA580C] bg-[#FFF5ED] px-3 py-1.5 text-xs font-medium text-[#C2410C] transition-colors hover:bg-[#FFEDD5] cursor-pointer whitespace-nowrap"
+                  >
+                    <Hand className="h-3.5 w-3.5" />
+                    <span>이 질문 이어받기</span>
                   </button>
                 )}
                 {activeConv.status === 'thinking' && activeConv.isAssignedToMe && (
@@ -490,12 +529,18 @@ export function AiWorkbenchView({
 
                     <div className="flex items-center gap-2">
                       <span className="hidden text-[11px] text-[#968176] sm:inline">
-                        Ctrl + Enter 전송
+                        {!canControlActive
+                          ? '이 질문을 이어받으면 전송할 수 있어요'
+                          : 'Ctrl + Enter 전송'}
                       </span>
                       <button
                         type="button"
                         onClick={handleSend}
-                        disabled={(!replyText.trim() && attachments.length === 0) || uploading}
+                        disabled={
+                          (!replyText.trim() && attachments.length === 0) ||
+                          uploading ||
+                          !canControlActive
+                        }
                         className="inline-flex items-center gap-1.5 rounded-lg bg-[#EA580C] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#C2410C] disabled:bg-[#F3DDD0] disabled:text-[#A48D7E] cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
                       >
                         <Send className="h-3.5 w-3.5" />

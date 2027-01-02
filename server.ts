@@ -250,12 +250,12 @@ wss.on('connection', (ws: WebSocket) => {
 
       case 'ai:status': {
         if (info.role !== 'ai' || !info.aiAuthorized) return;
-        // Pass dummy match? Actually use direct WS check by updating with token-free wrapper or storing token in ConnectedSocket
-        const res = await updateAiStatusWithAuthorizedSocket(
-          info.clientId,
-          event.conversationId,
-          event.statusText
-        );
+        const res = await updateAiStatus({
+          clientId: info.clientId,
+          aiToken: socketTokens.get(info),
+          conversationId: event.conversationId,
+          statusText: event.statusText,
+        });
         if (!res.ok) {
           send(ws, { type: 'toast', tone: 'error', message: res.message });
         }
@@ -264,13 +264,14 @@ wss.on('connection', (ws: WebSocket) => {
 
       case 'ai:reply': {
         if (info.role !== 'ai' || !info.aiAuthorized) return;
-        const res = await submitAiReplyWithAuthorizedSocket(
-          info.clientId,
-          event.conversationId,
-          event.messageId,
-          event.text,
-          event.attachments
-        );
+        const res = await submitAiReply({
+          clientId: info.clientId,
+          aiToken: socketTokens.get(info),
+          conversationId: event.conversationId,
+          messageId: event.messageId,
+          text: event.text,
+          attachments: event.attachments,
+        });
         if (!res.ok) {
           send(ws, { type: 'toast', tone: 'error', message: res.message });
         }
@@ -279,7 +280,11 @@ wss.on('connection', (ws: WebSocket) => {
 
       case 'ai:pass': {
         if (info.role !== 'ai' || !info.aiAuthorized) return;
-        const res = await passAiQuestionWithAuthorizedSocket(info.clientId, event.conversationId);
+        const res = await passAiQuestion({
+          clientId: info.clientId,
+          aiToken: socketTokens.get(info),
+          conversationId: event.conversationId,
+        });
         send(ws, {
           type: 'toast',
           tone: res.ok ? 'info' : 'error',
@@ -290,7 +295,11 @@ wss.on('connection', (ws: WebSocket) => {
 
       case 'ai:claim': {
         if (info.role !== 'ai' || !info.aiAuthorized) return;
-        const res = await claimAiQuestionWithAuthorizedSocket(info.clientId, event.conversationId);
+        const res = await claimAiQuestion({
+          clientId: info.clientId,
+          aiToken: socketTokens.get(info),
+          conversationId: event.conversationId,
+        });
         if (!res.ok) {
           send(ws, { type: 'toast', tone: 'error', message: res.message });
         }
@@ -311,7 +320,7 @@ wss.on('connection', (ws: WebSocket) => {
               await handleClientDisconnect();
               await broadcastPresence();
             })();
-          }, 62_000);
+          }, 122_000);
           timer.unref?.();
         }
         await broadcastPresence();
@@ -322,40 +331,6 @@ wss.on('connection', (ws: WebSocket) => {
 
 // Store verified token per WS connection so WS AI actions reuse exact engine validation
 const socketTokens = new WeakMap<ConnectedSocket, string>();
-
-async function updateAiStatusWithAuthorizedSocket(
-  clientId: string,
-  conversationId: string,
-  statusText: string
-) {
-  const sock = Array.from(clients.values()).find((c) => c.clientId === clientId && c.aiAuthorized);
-  const aiToken = sock ? socketTokens.get(sock) : undefined;
-  return updateAiStatus({ clientId, aiToken, conversationId, statusText });
-}
-
-async function submitAiReplyWithAuthorizedSocket(
-  clientId: string,
-  conversationId: string,
-  messageId: string,
-  text: string,
-  attachments: unknown
-) {
-  const sock = Array.from(clients.values()).find((c) => c.clientId === clientId && c.aiAuthorized);
-  const aiToken = sock ? socketTokens.get(sock) : undefined;
-  return submitAiReply({ clientId, aiToken, conversationId, messageId, text, attachments });
-}
-
-async function passAiQuestionWithAuthorizedSocket(clientId: string, conversationId: string) {
-  const sock = Array.from(clients.values()).find((c) => c.clientId === clientId && c.aiAuthorized);
-  const aiToken = sock ? socketTokens.get(sock) : undefined;
-  return passAiQuestion({ clientId, aiToken, conversationId });
-}
-
-async function claimAiQuestionWithAuthorizedSocket(clientId: string, conversationId: string) {
-  const sock = Array.from(clients.values()).find((c) => c.clientId === clientId && c.aiAuthorized);
-  const aiToken = sock ? socketTokens.get(sock) : undefined;
-  return claimAiQuestion({ clientId, aiToken, conversationId });
-}
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
